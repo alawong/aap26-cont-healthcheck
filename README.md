@@ -261,7 +261,7 @@ Every check prints one of:
 
 - `PASS` — healthy
 - `WARN` — worth investigating, not necessarily broken
-- `FAIL` — a real problem
+- `FAIL` — a problem that is blocking AAP from fully functioning
 - `INFO` — context, or a check that was skipped (e.g. no permission)
 
 The run ends with a summary line counting each, plus an overall verdict.
