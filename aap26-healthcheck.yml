@@ -14,7 +14,7 @@
 #   aap_healthcheck_script_src    - local path to the script (default: repo root script)
 
 - name: Run AAP 2.6 containerized healthcheck on deployment nodes
-  hosts: all, !database
+  hosts: all, !database, !redis
   gather_facts: true
 
   vars:
