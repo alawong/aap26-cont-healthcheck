@@ -1,0 +1,19 @@
+#jinja2: lstrip_blocks: True, trim_blocks: True
+{%- set connectivity_stdout -%}
+== External dependencies ==
+
+Outbound connectivity:
+{% for result in aap_healthcheck_connectivity_results -%}
+  [ {{ result.status | upper }} ] {{ result.label }} {{ result.target }}{% if result.status == 'pass' %} reachable (TCP){% elif result.severity == 'warn' %} not reachable (TCP) — direct registry access may not be required{% else %} not reachable (TCP){% endif %}
+
+{% endfor -%}
+{% if aap_healthcheck_connectivity_results | length == 0 -%}
+  [ INFO ] No external dependency targets defined for this node type
+
+{% endif -%}
+{%- endset -%}
+pass: {{ aap_healthcheck_connectivity_results | selectattr('status', 'equalto', 'pass') | list | length }}
+warn: {{ aap_healthcheck_connectivity_results | selectattr('status', 'equalto', 'warn') | list | length }}
+fail: {{ aap_healthcheck_connectivity_results | selectattr('status', 'equalto', 'fail') | list | length }}
+failed: {{ (aap_healthcheck_connectivity_results | selectattr('status', 'equalto', 'fail') | list | length) > 0 }}
+stdout: {{ connectivity_stdout | to_json }}

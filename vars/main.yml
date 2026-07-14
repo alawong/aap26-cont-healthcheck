@@ -1,0 +1,139 @@
+---
+aap_aio_deployment: false
+aap_healthcheck_script_src: scripts/aap26-healthcheck.sh
+aap_healthcheck_extra_args: []
+
+aap_healthcheck_inventory_var_pattern: >-
+  (gateway|controller|hub|eda)_pg_|^pg_host$|^pg_port$|postgresql_admin_|^postgres_admin_|^postgresql_port$|^install_pg_port$|^receptor_|redis_|^gateway_redis|^eda_redis|^registry_url$|(gateway|controller|hub|eda)_nginx_
+
+aap_healthcheck_receptor_port: "{{ receptor_port | default(receptor_listener_port) | default(27199) }}"
+
+aap_healthcheck_connectivity_results: []
+
+aap_healthcheck_host_pattern: automationgateway:automationcontroller:automationhub:automationeda:database:redis:execution_nodes:hop_nodes
+
+aap_healthcheck_connectivity_timeout: 10
+
+# Vault-encrypted API token for post-install healthcheck API probes.
+aap_api_token: !vault |
+      $ANSIBLE_VAULT;1.1;AES256
+      61643430663762663564316438666364356464643262643135333336363230353435653566393363
+      3864383934366232343134343163613561376437633535380a336166363539376163366536616435
+      66353730633137663738346632313665653663383233623062663865343238623031613034633438
+      6136303536666534360a353633306363393133623163333131346337333134396234313666623733
+      31353466633962656336353037313139353532326235643965653365613966636164
+
+# Regex patterns for parsing profile INFO lines from script stdout.
+aap_healthcheck_profile_stdout_fields:
+  - key: cpus
+    pattern: '\[ INFO \] CPUs: ([0-9]+) logical core'
+  - key: memory_mb
+    pattern: '\[ INFO \] Memory: ([0-9]+) MB total'
+  - key: swap_total_mb
+    pattern: '\[ INFO \] Memory: [0-9]+ MB total, swap ([0-9]+) MB'
+  - key: root_disk_total_gb
+    pattern: '\[ INFO \] Storage /: ([0-9]+)G total'
+  - key: storage_root
+    pattern: '\[ INFO \] Storage /: (.+)'
+  - key: storage_var
+    pattern: '\[ INFO \] Storage /var: (.+)'
+  - key: os
+    pattern: '\[ INFO \] OS: (.+)'
+  - key: kernel
+    pattern: '\[ INFO \] Kernel: (.+)'
+  - key: timezone
+    pattern: '\[ INFO \] Timezone: (.+)'
+  - key: selinux_mode
+    pattern: '\[ INFO \] SELinux: ([^ ]+) \(policy'
+  - key: selinux_policy
+    pattern: '\[ INFO \] SELinux: [^ ]+ \(policy ([^)]+)\)'
+  - key: ntp_synchronized
+    pattern: '\[ INFO \] NTP synchronized: (.+)'
+  - key: podman_version
+    pattern: '\[ INFO \] Podman: ([^ ]+) \(rootless='
+  - key: podman_rootless
+    pattern: '\[ INFO \] Podman: [^ ]+ \(rootless=([^)]+)\)'
+  - key: container_selinux
+    pattern: '\[ INFO \] container-selinux: (.+)'
+  - key: install_user
+    pattern: '\[ INFO \] Install user: (.+)'
+  - key: subuid_configured
+    pattern: '\[ INFO \] subuid/subgid configured: (.+)'
+  - key: linger_enabled
+    pattern: '\[ INFO \] systemd user linger: (.+)'
+
+# Display fields for per-node and cluster consistency report sections.
+aap_healthcheck_profile_fields:
+  - key: cpus
+    label: CPUs
+    node_fmt: '%s logical CPU(s)'
+    cluster_fmt: '%s logical CPU(s) on all hosts'
+  - key: memory_mb
+    label: Memory
+    node_fmt: '%s MB total RAM'
+    cluster_fmt: '%s MB total RAM on all hosts'
+  - key: swap_total_mb
+    label: Swap
+    node_fmt: '%s MB total swap'
+    cluster_fmt: '%s MB total swap on all hosts'
+  - key: root_disk_total_gb
+    label: Root disk
+    node_fmt: '%s GB on /'
+    cluster_fmt: '%s GB root disk on all hosts'
+  - key: fs_type_root
+    label: FS (/)
+    node_fmt: '%s'
+    cluster_fmt: '%s root filesystem on all hosts'
+  - key: fs_type_var
+    label: FS (/var)
+    node_fmt: '%s'
+    cluster_fmt: '%s /var filesystem on all hosts'
+  - key: os
+    label: OS
+    node_fmt: '%s'
+    cluster_fmt: '%s on all hosts'
+  - key: kernel
+    label: Kernel
+    node_fmt: '%s'
+    cluster_fmt: '%s on all hosts'
+  - key: timezone
+    label: Timezone
+    node_fmt: '%s'
+    cluster_fmt: '%s on all hosts'
+  - key: selinux_mode
+    label: SELinux
+    node_fmt: '%s'
+    cluster_fmt: '%s SELinux mode on all hosts'
+  - key: selinux_policy
+    label: SELinux policy
+    node_fmt: '%s'
+    cluster_fmt: '%s SELinux policy on all hosts'
+  - key: ntp_synchronized
+    label: NTP sync
+    node_fmt: '%s'
+    cluster_fmt: '%s NTP synchronized on all hosts'
+  - key: podman_version
+    label: Podman
+    node_fmt: '%s'
+    cluster_fmt: 'version %s on all hosts'
+  - key: podman_rootless
+    label: Podman rootless
+    node_fmt: '%s'
+    cluster_fmt: 'rootless=%s on all hosts'
+  - key: container_selinux
+    label: container-selinux
+    node_fmt: '%s'
+    cluster_fmt: '%s on all hosts'
+  - key: install_user
+    label: Install user
+    node_fmt: '%s'
+    cluster_fmt: '%s install user on all hosts'
+  - key: subuid_configured
+    label: subuid/subgid
+    node_fmt: '%s'
+    cluster_fmt: '%s subuid/subgid on all hosts'
+  - key: linger_enabled
+    label: User linger
+    node_fmt: '%s'
+    cluster_fmt: 'linger=%s on all hosts'
+...

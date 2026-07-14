@@ -1,0 +1,67 @@
+#jinja2: lstrip_blocks: True, trim_blocks: True
+{# Table 4 inter-node TCP targets from each AAP host (AAP 2.6 containerized). #}
+{% set ns = namespace(targets=[]) -%}
+{% set nodetype = aap_healthcheck_node_type -%}
+{% set self_hosts = [inventory_hostname, ansible_host | default('')] -%}
+{% set registry_host = (registry_url | default('registry.redhat.io'))
+   | regex_replace('^https?://', '')
+   | regex_replace('/.*', '')
+   | trim -%}
+{% set gateway_host = groups['automationgateway'] | default([]) | first | default('') -%}
+{% set controller_https = controller_nginx_https_port | default(8443) | int -%}
+{% set hub_https = hub_nginx_https_port | default(8444) | int -%}
+{% set eda_https = eda_nginx_https_port | default(8445) | int -%}
+{% set mesh_peers = query('inventory_hostnames', 'automationcontroller:execution_nodes:hop_nodes')
+   | reject('equalto', inventory_hostname)
+   | list -%}
+{% if nodetype in ['automationgateway', 'automationcontroller', 'automationhub', 'automationeda', 'automationedacontroller', 'aio']
+   and aap_healthcheck_pg_host | default('') | trim | length > 0
+   and aap_healthcheck_pg_host not in self_hosts -%}
+{% set ns.targets = ns.targets + [{'label': 'PostgreSQL', 'host': aap_healthcheck_pg_host, 'port': aap_healthcheck_pg_port | int, 'severity': 'fail'}] -%}
+{% endif -%}
+{% if nodetype in ['automationgateway', 'automationeda', 'automationedacontroller', 'aio']
+   and aap_healthcheck_redis_host | default('') | trim | length > 0
+   and aap_healthcheck_redis_host not in self_hosts -%}
+{% set ns.targets = ns.targets + [{'label': 'Redis', 'host': aap_healthcheck_redis_host, 'port': aap_healthcheck_redis_port | int, 'severity': 'fail'}] -%}
+{% if redis_mode | default('') == 'cluster' -%}
+{% set ns.targets = ns.targets + [{'label': 'Redis cluster bus', 'host': aap_healthcheck_redis_host, 'port': 16379, 'severity': 'fail'}] -%}
+{% endif -%}
+{% endif -%}
+{% if nodetype in ['automationgateway', 'aio'] -%}
+{% for peer in groups['automationcontroller'] | default([]) -%}
+{% if peer not in self_hosts -%}
+{% set ns.targets = ns.targets + [{'label': 'Gateway -> Controller', 'host': peer, 'port': controller_https, 'severity': 'fail'}] -%}
+{% endif -%}
+{% endfor -%}
+{% for peer in groups['automationhub'] | default([]) -%}
+{% if peer not in self_hosts -%}
+{% set ns.targets = ns.targets + [{'label': 'Gateway -> Hub', 'host': peer, 'port': hub_https, 'severity': 'fail'}] -%}
+{% endif -%}
+{% endfor -%}
+{% for peer in groups['automationeda'] | default([]) -%}
+{% if peer not in self_hosts -%}
+{% set ns.targets = ns.targets + [{'label': 'Gateway -> EDA', 'host': peer, 'port': eda_https, 'severity': 'fail'}] -%}
+{% endif -%}
+{% endfor -%}
+{% endif -%}
+{% if nodetype in ['automationeda', 'automationedacontroller', 'aio'] -%}
+{% for peer in groups['automationcontroller'] | default([]) -%}
+{% if peer not in self_hosts -%}
+{% set ns.targets = ns.targets + [{'label': 'EDA -> Controller', 'host': peer, 'port': controller_https, 'severity': 'fail'}] -%}
+{% endif -%}
+{% endfor -%}
+{% endif -%}
+{% if nodetype in ['execution_nodes', 'hop_nodes']
+   and gateway_host | trim | length > 0
+   and gateway_host not in self_hosts -%}
+{% set ns.targets = ns.targets + [{'label': 'Mesh node -> Platform gateway', 'host': gateway_host, 'port': 443, 'severity': 'fail'}] -%}
+{% endif -%}
+{% if nodetype in ['automationcontroller', 'execution_nodes', 'hop_nodes', 'aio'] -%}
+{% for peer in mesh_peers -%}
+{% set ns.targets = ns.targets + [{'label': 'Receptor mesh peer', 'host': peer, 'port': aap_healthcheck_receptor_port | int, 'severity': 'fail'}] -%}
+{% endfor -%}
+{% endif -%}
+{% if nodetype in ['automationcontroller', 'execution_nodes', 'aio'] -%}
+{% set ns.targets = ns.targets + [{'label': 'Container registry', 'host': registry_host, 'port': 443, 'severity': 'warn'}] -%}
+{% endif -%}
+targets: {{ ns.targets | to_json }}

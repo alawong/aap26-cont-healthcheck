@@ -1,0 +1,11 @@
+#jinja2: lstrip_blocks: True, trim_blocks: True
+{%- set aap_healthcheck_stdout = aap_healthcheck_result.stdout if (aap_healthcheck_result.stdout is string) else (aap_healthcheck_result.stdout_lines | default([]) | join('\n')) -%}
+{%- set aap_healthcheck_host_profile_stdout = (aap_healthcheck_stdout | default('')
+      | regex_findall('(?ms)== Host profile ==\r?\n(.*?)\r?\n== '))
+     | first | default(aap_healthcheck_stdout, true) -%}
+{%- set ns = namespace(profile={}) -%}
+{%- for field in aap_healthcheck_profile_stdout_fields -%}
+{%- set value = aap_healthcheck_host_profile_stdout | regex_findall(field.pattern) | first | default('unknown', true) -%}
+{%- set ns.profile = ns.profile | combine({field.key: value}) -%}
+{%- endfor -%}
+profile: {{ ns.profile | to_json }}

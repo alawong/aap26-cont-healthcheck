@@ -1,0 +1,22 @@
+#jinja2: lstrip_blocks: True, trim_blocks: True
+{%- set aap_healthcheck_stdout = aap_healthcheck_result.stdout if (aap_healthcheck_result.stdout is string) else (aap_healthcheck_result.stdout_lines | default([]) | join('\n')) -%}
+{%- set aap_healthcheck_profile_json_str = (aap_healthcheck_stdout | default('') | regex_findall('AAP_HEALTHCHECK_PROFILE=(\\{.+\\})') | last) | default('', true) -%}
+{%- if aap_healthcheck_profile_json_str is mapping -%}
+{%- set aap_healthcheck_profile_from_script = aap_healthcheck_profile_json_str -%}
+{%- elif aap_healthcheck_profile_json_str is string and (aap_healthcheck_profile_json_str | trim | length > 2) -%}
+{%- set aap_healthcheck_profile_from_script = aap_healthcheck_profile_json_str | from_json -%}
+{%- else -%}
+{%- set aap_healthcheck_profile_from_script = {} -%}
+{%- endif -%}
+{%- set aap_healthcheck_profile_from_stdout = (lookup('template', 'aap26-healthcheck-profile-from-stdout.yaml.j2') | from_yaml).profile -%}
+{%- set aap_healthcheck_profile_parsed = aap_healthcheck_profile_from_stdout | combine(aap_healthcheck_profile_from_script) -%}
+{%- set connectivity_stdout = aap_healthcheck_connectivity_summary.stdout | default('') | trim -%}
+{%- set script_stdout = aap_healthcheck_stdout | regex_replace('AAP_HEALTHCHECK_PROFILE=\\{.*\\}\\s*', '') | trim -%}
+hostname: {{ inventory_hostname | to_json }}
+nodetype: {{ ('aio' if aap_aio_deployment else aap_healthcheck_node_type) | to_json }}
+stdout: {{ (connectivity_stdout ~ ('\n\n' if connectivity_stdout | length > 0 else '') ~ script_stdout) | to_json }}
+failed: {{ ((aap_healthcheck_result.rc != 0) or (aap_healthcheck_connectivity_summary.failed | default(false) | bool)) | to_json }}
+pass: {{ ((aap_healthcheck_connectivity_summary.pass | default(0) | int) + (aap_healthcheck_stdout | regex_findall('\\[ PASS \\]') | length)) | int }}
+warn: {{ ((aap_healthcheck_connectivity_summary.warn | default(0) | int) + (aap_healthcheck_stdout | regex_findall('\\[ WARN \\]') | length)) | int }}
+fail: {{ ((aap_healthcheck_connectivity_summary.fail | default(0) | int) + (aap_healthcheck_stdout | regex_findall('\\[ FAIL \\]') | length)) | int }}
+profile: {{ aap_healthcheck_profile_parsed | combine({'host': inventory_hostname}) | to_json }}

@@ -1,0 +1,26 @@
+AAP 2.6 Containerized Pre-install Checks for {{ aap_host }}
+================================================================================
+SUMMARY:
+
+Host: {{ aap_host }}
+Node type: {{ aap_healthcheck_node_report.nodetype }}
+Date: {{ aap_healthcheck_report_timestamp_display }} UTC
+Status: {{ 'FAIL' if aap_healthcheck_node_report.failed | bool else 'PASS' }}
+PASS: {{ aap_healthcheck_node_report.pass }}   WARN: {{ aap_healthcheck_node_report.warn }}   FAIL: {{ aap_healthcheck_node_report.fail }}
+================================================================================
+
+HOST PROFILE
+
+{% if aap_healthcheck_node_report.profile is defined -%}
+{% for field in aap_healthcheck_profile_fields -%}
+{{ '%-22s %s' | format(field.label ~ ':', field.node_fmt | format(aap_healthcheck_node_report.profile[field.key] | default('unknown'))) }}
+{% endfor -%}
+{% else -%}
+Host profile data not available for this node.
+{% endif -%}
+
+================================================================================
+
+FULL REPORT:
+
+{{ aap_healthcheck_node_report.stdout }}
