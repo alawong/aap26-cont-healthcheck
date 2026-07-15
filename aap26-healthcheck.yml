@@ -302,7 +302,4 @@
           Healthcheck failed on {{ aap_healthcheck_failed_hosts | join(', ') }}.
           Review the report at {{ aap_healthcheck_report_file.dest }}.
       when: aap_healthcheck_failed_hosts | length > 0
-<<<<<<< HEAD
 ...
-=======
->>>>>>> 2e3e7eb (Updated playbooks to allow checks on non AAP managed DBs, softened checks on FQDN and pg ports)
