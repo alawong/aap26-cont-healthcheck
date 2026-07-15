@@ -1,0 +1,9 @@
+#jinja2: lstrip_blocks: True, trim_blocks: True
+{%- set ns = namespace(failed=[]) -%}
+{%- for h in aap_healthcheck_hosts -%}
+{%- set report = hostvars[h].aap_healthcheck_report | default(none) -%}
+{%- if report and (report.failed | bool) -%}
+{%- set ns.failed = ns.failed + [h] -%}
+{%- endif -%}
+{%- endfor -%}
+failed_hosts: {{ ns.failed | to_json }}

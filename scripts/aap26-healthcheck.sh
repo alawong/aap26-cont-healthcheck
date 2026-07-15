@@ -17,7 +17,11 @@
 #                         all-in-one node:
 #                         automationgateway | automationcontroller |
 #                         automationhub | automationeda |
-#                         automationedacontroller | execution_nodes | aio
+#                         automationedacontroller | execution_nodes | hop_nodes |
+#                         database | redis | aio
+#   --preinstall        Pre-install checks (no existing AAP deployment).
+#   --existing-installation
+#                       Validate an existing deployment (default).
 #   --api-host HOST     Base host for API probes (default: this node's FQDN on
 #                         the HTTPS port for the selected --nodetype)
 #   --log-lines N       Lines of container log to scan for errors (default: 200)
@@ -45,16 +49,44 @@ EXTERNAL_DB=0      # set by --external-db; auto-detected otherwise
 DB_HOST=""         # external DB host (optional), enables a reachability test
 DB_PORT="5432"
 DB_EXTERNAL=0      # resolved at runtime (flag OR no local postgres container)
+PG_DATABASE=""     # component database (e.g. gateway_pg_database)
+PG_USERNAME=""     # component DB user (e.g. gateway_pg_username)
+PG_PASSWORD=""     # component DB password (e.g. gateway_pg_password)
+PG_PASSWORD_FILE=""
+PG_EXEC_MODE=""    # container | host | "" (unset until pg_init_context runs)
+PG_CONTAINER=""    # local managed PostgreSQL container name
 EXTERNAL_REDIS=0   # set by --external-redis; auto-detected otherwise
 REDIS_HOST=""      # external Redis host (optional), enables a reachability test
 REDIS_PORT="6379"
 REDIS_EXTERNAL=0   # resolved at runtime (flag OR no local redis container)
+# AAP component NGINX / external listener ports (inventory *_nginx_*_port).
+GATEWAY_EXTERNAL_HTTPS_PORT="443"
+GATEWAY_NGINX_HTTPS_PORT="8446"
+GATEWAY_NGINX_HTTP_PORT="8083"
+CONTROLLER_NGINX_HTTPS_PORT="8443"
+CONTROLLER_NGINX_HTTP_PORT="8080"
+HUB_NGINX_HTTPS_PORT="8444"
+HUB_NGINX_HTTP_PORT="8081"
+EDA_NGINX_HTTPS_PORT="8445"
+EDA_NGINX_HTTP_PORT="8082"
+AAP_ALL_DBS_CHECKED=0
+RECEPTOR_PORT="27199"
+RECEPTOR_TYPE=""   # inventory: receptor_type (control|hybrid|hop|execution)
+# AAP PostgreSQL tuning targets for dedicated [database] hosts (validated natively).
+PG_EXPECTED_MAX_CONNECTIONS="2000"
+PG_EXPECTED_EFFECTIVE_IO_CONCURRENCY="200"
+PG_EXPECTED_RANDOM_PAGE_COST="1.1"
+PG_EXPECTED_SHARED_BUFFERS_RAM_PCT="25"
+PG_EXPECTED_WORK_MEM_RAM_PCT="25"
+PG_EXPECTED_MAINTENANCE_WORK_MEM_RAM_PCT="5"
 
 PASS_COUNT=0
 WARN_COUNT=0
 FAIL_COUNT=0
 NO_HEADER=0
 NO_SUMMARY=0
+PREINSTALL=0       # 1 = pre-install checks (no existing AAP deployment)
+AAP_CONTAINER_PATTERN='automation|gateway|controller|pulp|hub|receptor|postgres|redis|eda|awx|aap|envoy'
 
 # ----------------------------- arg parsing ---------------------------------
 print_help() {
@@ -73,7 +105,8 @@ Options:
                         inventory group name, or `aio` for all-in-one:
                         automationgateway | automationcontroller |
                         automationhub | automationeda |
-                        automationedacontroller | execution_nodes | aio
+                         automationedacontroller | execution_nodes | hop_nodes |
+                         database | redis | aio
   --api-host HOST     Base host for API probes (default: this node's FQDN on the
                         HTTPS port for the selected --nodetype; gateway 443,
                         controller 8443, hub 8444, eda 8445)
@@ -87,20 +120,48 @@ Options:
   --db-host HOST[:PORT]
                       External database host (implies --external-db). Enables a
                         TCP reachability test to the DB (default port 5432).
+  --pg-database NAME  Component database name (inventory: gateway_pg_database,
+                        controller_pg_database, hub_pg_database, etc.).
+  --pg-username USER  Component database user (inventory: gateway_pg_username,
+                        controller_pg_username, hub_pg_username, etc.).
+  --pg-password PASS  Component database password. Prefer --pg-password-file
+                        or the matching inventory *_pg_password variable.
+  --pg-password-file FILE
+                      Read the component database password from FILE (first line).
   --external-redis    Redis is external/managed (not a local container).
                         Auto-detected when no local redis container is found.
   --redis-host HOST[:PORT]
                       External Redis host (implies --external-redis). Enables a
                         TCP reachability test to Redis (default port 6379).
+  --receptor-type TYPE
+                      Mesh node role from inventory receptor_type: control,
+                        hybrid, hop, or execution. Usually exported from
+                        inventory by the healthcheck playbook.
   --log-lines N       Lines of container log to scan for errors (default: 200)
   --verbose, -v       Show extra detail (full container list, log excerpts)
   --no-color          Disable colored output
+  --preinstall        Pre-install checks for a host with no existing AAP deployment.
+                        Expects required ports to be free, no podman containers
+                        running, and no active AAP systemd user units or secrets.
+  --existing-installation
+                      Validate an existing AAP deployment (default).
   --no-header         Omit the title and node-type/host/date banner (for report embedding)
   --no-summary        Omit the summary section at the end (for report embedding)
   --help, -h          Show this help
 
 A token may also be supplied via the AAP_TOKEN environment variable.
 Precedence: --token  >  --token-file  >  $AAP_TOKEN.
+
+Pre-install mode may also be enabled with AAP_HEALTHCHECK_PREINSTALL=1.
+--preinstall and --existing-installation are mutually exclusive.
+
+Component database settings are read from the AAP installer inventory variable
+names in the environment (gateway_pg_*, controller_pg_*, hub_pg_*, eda_pg_*,
+postgresql_admin_* or postgres_admin_*, pg_port, etc.). The healthcheck
+playbook exports matching inventory variables automatically.
+When postgres_admin_username and postgres_admin_password (or postgresql_admin_*)
+are both set, server settings, hstore, and database owner checks are skipped.
+Password precedence: --pg-password > --pg-password-file > inventory *_pg_password.
 
 Exit codes: 0 = no failures, 1 = one or more FAIL checks.
 EOF
@@ -119,13 +180,25 @@ while [[ $# -gt 0 ]]; do
     --external-db)  EXTERNAL_DB=1; shift ;;
     --db-host)      DB_HOST="${2:-}"; EXTERNAL_DB=1; shift 2 ;;
     --db-host=*)    DB_HOST="${1#*=}"; EXTERNAL_DB=1; shift ;;
+    --pg-database)  PG_DATABASE="${2:-}"; shift 2 ;;
+    --pg-database=*) PG_DATABASE="${1#*=}"; shift ;;
+    --pg-username)  PG_USERNAME="${2:-}"; shift 2 ;;
+    --pg-username=*) PG_USERNAME="${1#*=}"; shift ;;
+    --pg-password)  PG_PASSWORD="${2:-}"; shift 2 ;;
+    --pg-password=*) PG_PASSWORD="${1#*=}"; shift ;;
+    --pg-password-file)   PG_PASSWORD_FILE="${2:-}"; shift 2 ;;
+    --pg-password-file=*) PG_PASSWORD_FILE="${1#*=}"; shift ;;
     --external-redis) EXTERNAL_REDIS=1; shift ;;
     --redis-host)     REDIS_HOST="${2:-}"; EXTERNAL_REDIS=1; shift 2 ;;
     --redis-host=*)   REDIS_HOST="${1#*=}"; EXTERNAL_REDIS=1; shift ;;
+    --receptor-type)  RECEPTOR_TYPE="${2:-}"; shift 2 ;;
+    --receptor-type=*) RECEPTOR_TYPE="${1#*=}"; shift ;;
     --log-lines) LOG_LINES="${2:-}"; shift 2 ;;
     --log-lines=*) LOG_LINES="${1#*=}"; shift ;;
     -v|--verbose) VERBOSE=1; shift ;;
     --no-color)  USE_COLOR=0; shift ;;
+    --preinstall) PREINSTALL=1; shift ;;
+    --existing-installation) PREINSTALL=0; shift ;;
     --no-header) NO_HEADER=1; shift ;;
     --no-summary) NO_SUMMARY=1; shift ;;
     -h|--help)   print_help; exit 0 ;;
@@ -133,12 +206,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "${AAP_HEALTHCHECK_PREINSTALL:-}" in
+  1|true|yes|TRUE|YES) PREINSTALL=1 ;;
+esac
+
 NODETYPE="$(echo "${NODETYPE}" | tr '[:upper:]' '[:lower:]')"
 case "${NODETYPE}" in
-  automationgateway|automationcontroller|automationhub|automationeda|automationedacontroller|execution_nodes|aio) ;;
+  automationgateway|automationcontroller|automationhub|automationeda|automationedacontroller|execution_nodes|hop_nodes|database|redis|aio) ;;
   "") echo "ERROR: --nodetype is required." >&2; echo "Try --help" >&2; exit 2 ;;
   *)  echo "ERROR: invalid --nodetype '${NODETYPE}'." >&2
-      echo "Valid: automationgateway, automationcontroller, automationhub, automationeda, automationedacontroller, execution_nodes, aio" >&2
+      echo "Valid: automationgateway, automationcontroller, automationhub, automationeda, automationedacontroller, execution_nodes, hop_nodes, database, redis, aio" >&2
       exit 2 ;;
 esac
 
@@ -177,6 +254,244 @@ if [[ -n "${REDIS_HOST}" && "${REDIS_HOST}" == *:* && "${REDIS_HOST}" != *:*:* ]
   [[ "${REDIS_PORT}" =~ ^[0-9]+$ ]] || REDIS_PORT="6379"
 fi
 
+# Component DB credentials: CLI > password file > environment.
+if [[ -z "${PG_PASSWORD}" && -n "${PG_PASSWORD_FILE}" ]]; then
+  if [[ -r "${PG_PASSWORD_FILE}" ]]; then
+    PG_PASSWORD="$(sed -n '1p' "${PG_PASSWORD_FILE}" | tr -d '\r\n')"
+  else
+    echo "ERROR: --pg-password-file '${PG_PASSWORD_FILE}' is not readable." >&2; exit 2
+  fi
+fi
+
+# Installer inventory variable names (gateway_pg_*, controller_pg_*, etc.) are
+# exported by the healthcheck playbook; applied per --nodetype when CLI flags
+# are unset. Precedence: --pg-* / --db-host > inventory environment variables.
+pg_inventory_prefix() {
+  case "${1}" in
+    automationgateway)        printf '%s' 'gateway' ;;
+    automationcontroller)     printf '%s' 'controller' ;;
+    automationhub)            printf '%s' 'hub' ;;
+    automationeda|automationedacontroller) printf '%s' 'eda' ;;
+    *)                        printf '%s' '' ;;
+  esac
+}
+
+pg_load_global_pg_port() {
+  local g val
+  for g in pg_port install_pg_port postgresql_port; do
+    val="${!g:-}"
+    if [[ "${val}" =~ ^[0-9]+$ ]]; then
+      DB_PORT="${val}"
+      return 0
+    fi
+  done
+}
+
+pg_resolve_inventory_db_host() {
+  [[ "${NODETYPE}" == "database" ]] && return 1
+  [[ -n "${DB_HOST}" ]] && return 0
+  local prefix p h
+  prefix="$(pg_inventory_prefix "${NODETYPE}")"
+  if [[ -n "${prefix}" ]]; then
+    h="${prefix}_pg_host"
+    if [[ -n "${!h:-}" ]]; then
+      DB_HOST="${!h}"
+      EXTERNAL_DB=1
+      return 0
+    fi
+  fi
+  for p in gateway controller hub eda; do
+    h="${p}_pg_host"
+    if [[ -n "${!h:-}" ]]; then
+      DB_HOST="${!h}"
+      EXTERNAL_DB=1
+      return 0
+    fi
+  done
+  return 1
+}
+
+pg_load_from_inventory_env() {
+  local prefix base varname val p
+
+  prefix="$(pg_inventory_prefix "${NODETYPE}")"
+  if [[ -n "${prefix}" ]]; then
+    for base in pg_host pg_port pg_database pg_username pg_password; do
+      varname="${prefix}_${base}"
+      val="${!varname:-}"
+      [[ -z "${val}" ]] && continue
+      case "${base}" in
+        pg_host)
+          if [[ -z "${DB_HOST}" ]]; then
+            DB_HOST="${val}"
+            EXTERNAL_DB=1
+          fi
+          ;;
+        pg_port)
+          [[ "${val}" =~ ^[0-9]+$ ]] && DB_PORT="${val}"
+          ;;
+        pg_database) [[ -z "${PG_DATABASE}" ]] && PG_DATABASE="${val}" ;;
+        pg_username) [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="${val}" ;;
+        pg_password) [[ -z "${PG_PASSWORD}" ]] && PG_PASSWORD="${val}" ;;
+      esac
+    done
+  elif [[ "${NODETYPE}" == "database" ]]; then
+    for p in gateway controller hub eda; do
+      for base in pg_port pg_database pg_username pg_password; do
+        varname="${p}_${base}"
+        val="${!varname:-}"
+        [[ -z "${val}" ]] && continue
+        case "${base}" in
+          pg_port)
+            [[ "${val}" =~ ^[0-9]+$ ]] && DB_PORT="${val}"
+            ;;
+          pg_database) [[ -z "${PG_DATABASE}" ]] && PG_DATABASE="${val}" ;;
+          pg_username) [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="${val}" ;;
+          pg_password) [[ -z "${PG_PASSWORD}" ]] && PG_PASSWORD="${val}" ;;
+        esac
+      done
+    done
+    [[ -z "${PG_USERNAME}" && -n "$(pg_admin_username)" ]] && PG_USERNAME="$(pg_admin_username)"
+    [[ -z "${PG_PASSWORD}" && -n "$(pg_admin_password)" ]] && PG_PASSWORD="$(pg_admin_password)"
+    pg_load_global_pg_port
+    return 0
+  elif [[ "${NODETYPE}" == "aio" ]]; then
+    for p in gateway controller hub eda; do
+      for base in pg_host pg_port pg_database pg_username pg_password; do
+        varname="${p}_${base}"
+        val="${!varname:-}"
+        [[ -z "${val}" ]] && continue
+        case "${base}" in
+          pg_host)
+            [[ -z "${DB_HOST}" ]] && DB_HOST="${val}" && EXTERNAL_DB=1
+            ;;
+          pg_port)
+            [[ "${val}" =~ ^[0-9]+$ ]] && DB_PORT="${val}"
+            ;;
+          pg_database) [[ -z "${PG_DATABASE}" ]] && PG_DATABASE="${val}" ;;
+          pg_username) [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="${val}" ;;
+          pg_password) [[ -z "${PG_PASSWORD}" ]] && PG_PASSWORD="${val}" ;;
+        esac
+      done
+    done
+  fi
+
+  pg_load_global_pg_port
+  pg_resolve_inventory_db_host
+}
+
+pg_load_from_inventory_env
+
+# Installer inventory receptor_* / receptor_type variables are exported by the
+# healthcheck playbook. CLI --receptor-type overrides inventory.
+receptor_load_from_inventory_env() {
+  local val
+  if [[ -z "${RECEPTOR_TYPE}" ]]; then
+    val="${receptor_type:-}"
+    [[ -n "${val}" ]] && RECEPTOR_TYPE="$(echo "${val}" | tr '[:upper:]' '[:lower:]')"
+  else
+    RECEPTOR_TYPE="$(echo "${RECEPTOR_TYPE}" | tr '[:upper:]' '[:lower:]')"
+  fi
+  for val in "${receptor_port:-}" "${receptor_listener_port:-}"; do
+    [[ "${val}" =~ ^[0-9]+$ ]] && { RECEPTOR_PORT="${val}"; break; }
+  done
+}
+
+receptor_load_from_inventory_env
+
+# Installer inventory redis_* variables are exported by the healthcheck playbook.
+redis_parse_url_host() {
+  local url="$1"
+  [[ "${url}" =~ ^redis[s]?://([^:/]+)(:([0-9]+))? ]] || return 1
+  REDIS_HOST="${BASH_REMATCH[1]}"
+  [[ -n "${BASH_REMATCH[3]}" ]] && REDIS_PORT="${BASH_REMATCH[3]}"
+  EXTERNAL_REDIS=1
+  REDIS_EXTERNAL=1
+  return 0
+}
+
+redis_host_is_local() {
+  local h me short
+  [[ -z "${REDIS_HOST}" ]] && return 1
+  h="${REDIS_HOST%%:*}"
+  me="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo '')"
+  short="$(hostname 2>/dev/null || echo '')"
+  [[ "${h}" == "localhost" || "${h}" == "127.0.0.1" ]] && return 0
+  [[ -n "${me}" && "${h}" == "${me}" ]] && return 0
+  [[ -n "${short}" && "${h}" == "${short}" ]] && return 0
+  return 1
+}
+
+redis_load_from_inventory_env() {
+  local val h port_var
+  if [[ "${NODETYPE}" != "redis" ]]; then
+    for h in gateway_redis_host eda_redis_host redis_hostname redis_host; do
+      val="${!h:-}"
+      if [[ -n "${val}" ]]; then
+        REDIS_HOST="${val}"
+        EXTERNAL_REDIS=1
+        break
+      fi
+    done
+    if [[ -z "${REDIS_HOST}" ]]; then
+      val="${gateway_redis_url:-}"
+      [[ -n "${val}" ]] && redis_parse_url_host "${val}"
+    fi
+    if [[ -z "${REDIS_HOST}" ]]; then
+      val="${eda_redis_url:-}"
+      [[ -n "${val}" ]] && redis_parse_url_host "${val}"
+    fi
+    if [[ -z "${REDIS_HOST}" && "${REDIS_MODE:-}" == "standalone" && -n "${AAP_GATEWAY_PRIMARY_HOST:-}" ]]; then
+      REDIS_HOST="${AAP_GATEWAY_PRIMARY_HOST}"
+      EXTERNAL_REDIS=1
+    fi
+  fi
+  for port_var in gateway_redis_port eda_redis_port redis_port; do
+    val="${!port_var:-}"
+    [[ "${val}" =~ ^[0-9]+$ ]] && REDIS_PORT="${val}" && break
+  done
+}
+
+redis_load_from_inventory_env
+
+ports_load_from_inventory_env() {
+  local val
+  GATEWAY_NGINX_HTTPS_PORT="${gateway_nginx_https_port:-8446}"
+  GATEWAY_NGINX_HTTP_PORT="${gateway_nginx_http_port:-8083}"
+  CONTROLLER_NGINX_HTTPS_PORT="${controller_nginx_https_port:-8443}"
+  CONTROLLER_NGINX_HTTP_PORT="${controller_nginx_http_port:-8080}"
+  HUB_NGINX_HTTPS_PORT="${hub_nginx_https_port:-8444}"
+  HUB_NGINX_HTTP_PORT="${hub_nginx_http_port:-8081}"
+  EDA_NGINX_HTTPS_PORT="${eda_nginx_https_port:-8445}"
+  EDA_NGINX_HTTP_PORT="${eda_nginx_http_port:-8082}"
+  for val in "${gateway_pg_port:-}" "${controller_pg_port:-}" "${hub_pg_port:-}" "${eda_pg_port:-}" "${pg_port:-}"; do
+    [[ "${val}" =~ ^[0-9]+$ ]] && DB_PORT="${val}" && break
+  done
+  for val in "${gateway_redis_port:-}" "${eda_redis_port:-}" "${redis_port:-}"; do
+    [[ "${val}" =~ ^[0-9]+$ ]] && REDIS_PORT="${val}" && break
+  done
+}
+
+ports_load_from_inventory_env
+
+case "${RECEPTOR_TYPE}" in
+  ""|control|hybrid|hop|execution) ;;
+  *)
+    echo "ERROR: invalid --receptor-type '${RECEPTOR_TYPE}'." >&2
+    echo "Valid: control, hybrid, hop, execution" >&2
+    exit 2
+    ;;
+esac
+
+# Default mesh role from nodetype when inventory does not set receptor_type.
+if [[ -z "${RECEPTOR_TYPE}" ]]; then
+  case "${NODETYPE}" in
+    automationcontroller) RECEPTOR_TYPE="hybrid" ;;
+    execution_nodes)      RECEPTOR_TYPE="execution" ;;
+    hop_nodes)            RECEPTOR_TYPE="hop" ;;
+  esac
+fi
+
 # ----------------------------- expected secrets ----------------------------
 # Podman secrets created by the containerized installer, grouped by component.
 # Validated per node type below. 'database' secrets live on the node hosting
@@ -197,6 +512,7 @@ else
 fi
 
 section() { printf '\n%s== %s ==%s\n' "${C_BOLD}${C_BLU}" "$1" "${C_RST}"; }
+subsection() { printf '\n%s%s%s\n' "${C_BOLD}" "$1" "${C_RST}"; }
 pass()    { printf '  %s[ PASS ]%s %s\n' "${C_GRN}" "${C_RST}" "$1"; PASS_COUNT=$((PASS_COUNT+1)); }
 warn()    { printf '  %s[ WARN ]%s %s\n' "${C_YEL}" "${C_RST}" "$1"; WARN_COUNT=$((WARN_COUNT+1)); }
 fail()    { printf '  %s[ FAIL ]%s %s\n' "${C_RED}" "${C_RST}" "$1"; FAIL_COUNT=$((FAIL_COUNT+1)); }
@@ -308,11 +624,13 @@ preflight() {
   fi
 
   # API authentication mode (never print the token itself).
-  if [[ -n "${TOKEN}" ]]; then
-    info "API auth: bearer token supplied (source: ${TOKEN_SOURCE})"
-    [[ "${TOKEN_SOURCE}" == "cli" ]] && warn "Token passed on the command line is visible in 'ps' / shell history — prefer --token-file or \$AAP_TOKEN."
-  else
-    info "API auth: none — authenticated endpoints will report as auth-required, not failures."
+  if [[ "${PREINSTALL}" -eq 0 ]]; then
+    if [[ -n "${TOKEN}" ]]; then
+      info "API auth: bearer token supplied (source: ${TOKEN_SOURCE})"
+      [[ "${TOKEN_SOURCE}" == "cli" ]] && warn "Token passed on the command line is visible in 'ps' / shell history — prefer --token-file or \$AAP_TOKEN."
+    else
+      info "API auth: none — authenticated endpoints will report as auth-required, not failures."
+    fi
   fi
 }
 
@@ -371,7 +689,7 @@ check_selinux() {
   fi
 
   # Confinement actually applied: sample a running container's process label.
-  if [[ "${mode}" != "Disabled" ]]; then
+  if [[ "${PREINSTALL}" -eq 0 && "${mode}" != "Disabled" ]]; then
     local sample plabel
     sample="$(podman ps --format '{{.Names}}' 2>/dev/null | grep -viE 'receptor' | head -n1)"
     if [[ -n "${sample}" ]]; then
@@ -509,6 +827,213 @@ check_subid() {
   done
 }
 
+# ----------------------------- host profile -------------------------------
+# Collects a normalized host profile for node reports and cluster consistency
+# checks. Emits a machine-readable JSON line for the playbook to parse.
+collect_host_profile() {
+  local u uid linger pol synced tz root_dev var_dev
+
+  u="$(id -un 2>/dev/null || echo unknown)"
+  uid="$(id -u 2>/dev/null || echo unknown)"
+  HOST_PROFILE_CPUS="$(nproc 2>/dev/null || echo unknown)"
+
+  if have free; then
+    HOST_PROFILE_MEMORY_MB="$(free -m | awk '/^Mem:/{print $2}')"
+    HOST_PROFILE_SWAP_TOTAL_MB="$(free -m | awk '/^Swap:/{print $2}')"
+  elif [[ -r /proc/meminfo ]]; then
+    HOST_PROFILE_MEMORY_MB="$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo)"
+    HOST_PROFILE_SWAP_TOTAL_MB="$(awk '/^SwapTotal:/{printf "%d", $2/1024}' /proc/meminfo)"
+  else
+    HOST_PROFILE_MEMORY_MB="unknown"
+    HOST_PROFILE_SWAP_TOTAL_MB="unknown"
+  fi
+
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    HOST_PROFILE_OS="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-unknown}}")"
+  else
+    HOST_PROFILE_OS="unknown"
+  fi
+
+  HOST_PROFILE_KERNEL="$(uname -r 2>/dev/null || echo unknown)"
+  HOST_PROFILE_TIMEZONE="unknown"
+  HOST_PROFILE_NTP_SYNCHRONIZED="unknown"
+  if have timedatectl; then
+    HOST_PROFILE_TIMEZONE="$(timedatectl show -p Timezone --value 2>/dev/null || echo unknown)"
+    synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
+    [[ -n "${synced}" ]] && HOST_PROFILE_NTP_SYNCHRONIZED="${synced}"
+  fi
+
+  if have getenforce; then
+    HOST_PROFILE_SELINUX_MODE="$(getenforce 2>/dev/null || echo unknown)"
+  else
+    HOST_PROFILE_SELINUX_MODE="unknown"
+  fi
+  HOST_PROFILE_SELINUX_POLICY="unknown"
+  if have sestatus; then
+    pol="$(sestatus 2>/dev/null | awk -F: '/Loaded policy name/{gsub(/^[ \t]+/,"",$2);print $2}')"
+    [[ -z "${pol}" ]] && pol="$(sestatus 2>/dev/null | awk -F: '/Policy from config file/{gsub(/^[ \t]+/,"",$2);print $2}')"
+    [[ -n "${pol}" ]] && HOST_PROFILE_SELINUX_POLICY="${pol}"
+  fi
+
+  HOST_PROFILE_PODMAN_VERSION="$(podman version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)"
+  HOST_PROFILE_PODMAN_ROOTLESS="$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || echo unknown)"
+  HOST_PROFILE_INSTALL_USER="${u}"
+
+  if grep -qE "^(${u}|${uid}):" /etc/subuid 2>/dev/null \
+     && grep -qE "^(${u}|${uid}):" /etc/subgid 2>/dev/null; then
+    HOST_PROFILE_SUBUID_CONFIGURED="yes"
+  else
+    HOST_PROFILE_SUBUID_CONFIGURED="no"
+  fi
+
+  HOST_PROFILE_LINGER_ENABLED="unknown"
+  if have loginctl; then
+    linger="$(loginctl show-user "${u}" -p Linger --value 2>/dev/null || true)"
+    [[ -n "${linger}" ]] && HOST_PROFILE_LINGER_ENABLED="${linger}"
+  fi
+
+  HOST_PROFILE_FS_TYPE_ROOT="unknown"
+  HOST_PROFILE_FS_TYPE_VAR="unknown"
+  HOST_PROFILE_ROOT_DISK_TOTAL_GB="unknown"
+  HOST_PROFILE_STORAGE_ROOT="unknown"
+  HOST_PROFILE_STORAGE_VAR="unknown"
+  if df -hP / >/dev/null 2>&1; then
+    HOST_PROFILE_FS_TYPE_ROOT="$(df -PT / 2>/dev/null | awk 'NR==2{print $2}')"
+    HOST_PROFILE_ROOT_DISK_TOTAL_GB="$(df -BG / 2>/dev/null | awk 'NR==2{gsub(/G$/,"",$2); print $2}')"
+    HOST_PROFILE_STORAGE_ROOT="$(df -hP / 2>/dev/null | awk 'NR==2{printf "%s total, %s used, %s free (%s)", $2, $3, $4, $5}')"
+  fi
+  if df -hP /var >/dev/null 2>&1; then
+    root_dev="$(df -P / 2>/dev/null | awk 'NR==2{print $1}')"
+    var_dev="$(df -P /var 2>/dev/null | awk 'NR==2{print $1}')"
+    HOST_PROFILE_FS_TYPE_VAR="$(df -PT /var 2>/dev/null | awk 'NR==2{print $2}')"
+    HOST_PROFILE_STORAGE_VAR="$(df -hP /var 2>/dev/null | awk 'NR==2{printf "%s total, %s used, %s free (%s)", $2, $3, $4, $5}')"
+    [[ "${var_dev}" == "${root_dev}" ]] && HOST_PROFILE_FS_TYPE_VAR="${HOST_PROFILE_FS_TYPE_ROOT}"
+  fi
+
+  if have rpm && rpm -q container-selinux >/dev/null 2>&1; then
+    HOST_PROFILE_CONTAINER_SELINUX="$(rpm -q --qf '%{VERSION}-%{RELEASE}' container-selinux 2>/dev/null || echo installed)"
+  else
+    HOST_PROFILE_CONTAINER_SELINUX="not_installed"
+  fi
+}
+
+report_host_profile_info() {
+  section "Host profile"
+  info "CPUs: ${HOST_PROFILE_CPUS} logical core(s)"
+  info "Memory: ${HOST_PROFILE_MEMORY_MB} MB total, swap ${HOST_PROFILE_SWAP_TOTAL_MB:-?} MB"
+  info "Storage /: ${HOST_PROFILE_STORAGE_ROOT}"
+  [[ -n "${HOST_PROFILE_STORAGE_VAR}" && "${HOST_PROFILE_STORAGE_VAR}" != "unknown" ]] \
+    && info "Storage /var: ${HOST_PROFILE_STORAGE_VAR}"
+  info "OS: ${HOST_PROFILE_OS}"
+  info "Kernel: ${HOST_PROFILE_KERNEL}"
+  info "Timezone: ${HOST_PROFILE_TIMEZONE}"
+  info "SELinux: ${HOST_PROFILE_SELINUX_MODE} (policy ${HOST_PROFILE_SELINUX_POLICY})"
+  info "NTP synchronized: ${HOST_PROFILE_NTP_SYNCHRONIZED}"
+  info "Podman: ${HOST_PROFILE_PODMAN_VERSION} (rootless=${HOST_PROFILE_PODMAN_ROOTLESS})"
+  info "container-selinux: ${HOST_PROFILE_CONTAINER_SELINUX}"
+  info "Install user: ${HOST_PROFILE_INSTALL_USER}"
+  info "subuid/subgid configured: ${HOST_PROFILE_SUBUID_CONFIGURED}"
+  info "systemd user linger: ${HOST_PROFILE_LINGER_ENABLED}"
+}
+
+json_escape() {
+  local s="${1:-unknown}"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "${s}"
+}
+
+emit_host_profile_json() {
+  collect_host_profile
+  printf 'AAP_HEALTHCHECK_PROFILE={"cpus":"%s","memory_mb":"%s","swap_total_mb":"%s","os":"%s","kernel":"%s","timezone":"%s","selinux_mode":"%s","selinux_policy":"%s","ntp_synchronized":"%s","podman_version":"%s","podman_rootless":"%s","install_user":"%s","subuid_configured":"%s","linger_enabled":"%s","fs_type_root":"%s","fs_type_var":"%s","root_disk_total_gb":"%s","storage_root":"%s","storage_var":"%s","container_selinux":"%s"}\n' \
+    "$(json_escape "${HOST_PROFILE_CPUS}")" \
+    "$(json_escape "${HOST_PROFILE_MEMORY_MB}")" \
+    "$(json_escape "${HOST_PROFILE_SWAP_TOTAL_MB}")" \
+    "$(json_escape "${HOST_PROFILE_OS}")" \
+    "$(json_escape "${HOST_PROFILE_KERNEL}")" \
+    "$(json_escape "${HOST_PROFILE_TIMEZONE}")" \
+    "$(json_escape "${HOST_PROFILE_SELINUX_MODE}")" \
+    "$(json_escape "${HOST_PROFILE_SELINUX_POLICY}")" \
+    "$(json_escape "${HOST_PROFILE_NTP_SYNCHRONIZED}")" \
+    "$(json_escape "${HOST_PROFILE_PODMAN_VERSION}")" \
+    "$(json_escape "${HOST_PROFILE_PODMAN_ROOTLESS}")" \
+    "$(json_escape "${HOST_PROFILE_INSTALL_USER}")" \
+    "$(json_escape "${HOST_PROFILE_SUBUID_CONFIGURED}")" \
+    "$(json_escape "${HOST_PROFILE_LINGER_ENABLED}")" \
+    "$(json_escape "${HOST_PROFILE_FS_TYPE_ROOT}")" \
+    "$(json_escape "${HOST_PROFILE_FS_TYPE_VAR}")" \
+    "$(json_escape "${HOST_PROFILE_ROOT_DISK_TOTAL_GB}")" \
+    "$(json_escape "${HOST_PROFILE_STORAGE_ROOT}")" \
+    "$(json_escape "${HOST_PROFILE_STORAGE_VAR}")" \
+    "$(json_escape "${HOST_PROFILE_CONTAINER_SELINUX}")"
+}
+
+# ----------------------------- pre-install state -----------------------------
+# Before the AAP installer runs, the install user should have a clean Podman
+# state: no running containers, no active AAP quadlets, and linger enabled.
+check_preinstall_state() {
+  section "Install readiness"
+
+  local u linger units secrets leftover names running
+
+  u="$(id -un)"
+  if ! have loginctl; then
+    warn "loginctl not available — cannot verify systemd user linger for ${u}"
+  else
+    linger="$(loginctl show-user "${u}" -p Linger --value 2>/dev/null || true)"
+    if [[ "${linger}" == "yes" ]]; then
+      pass "systemd user linger enabled for ${u}"
+    else
+      fail "systemd user linger not enabled for ${u} — run: loginctl enable-linger ${u}"
+    fi
+  fi
+
+  running="$(podman ps --format '{{.Names}}' 2>/dev/null | grep -c . || true)"
+  if [[ "${running}" -gt 0 ]]; then
+    names="$(podman ps --format '{{.Names}}' 2>/dev/null)"
+    fail "${running} podman container(s) still running — stop/remove before install:"
+    while read -r n; do [[ -n "${n}" ]] && detail "  ${n}"; done <<< "${names}"
+  else
+    pass "No podman containers running"
+  fi
+
+  leftover="$(podman ps -a --format '{{.Names}}' 2>/dev/null | grep -iE "${AAP_CONTAINER_PATTERN}" || true)"
+  if [[ -n "${leftover}" ]]; then
+    warn "Stopped AAP-related containers present from a prior install — remove before reinstall:"
+    while read -r n; do [[ -n "${n}" ]] && detail "  ${n}"; done <<< "${leftover}"
+  else
+    pass "No leftover AAP-related containers"
+  fi
+
+  if have systemctl; then
+    units="$(systemctl --user list-units --type=service --state=active --no-legend 2>/dev/null \
+      | awk '{print $1}' | grep -iE 'automation|receptor|postgres|redis|pulp|gateway|eda' || true)"
+    if [[ -n "${units}" ]]; then
+      fail "Active AAP-related systemd --user units detected — stop before install:"
+      while read -r unit; do [[ -n "${unit}" ]] && detail "  ${unit}"; done <<< "${units}"
+    else
+      pass "No active AAP-related systemd --user units"
+    fi
+  else
+    info "systemctl not available; skipping AAP unit check"
+  fi
+
+  if podman secret ls >/dev/null 2>&1; then
+    secrets="$(podman secret ls --format '{{.Name}}' 2>/dev/null \
+      | grep -iE 'aap|automation|gateway|controller|hub|eda|postgres|redis|receptor|awx' || true)"
+    if [[ -n "${secrets}" ]]; then
+      warn "Podman secrets from a prior install are present — remove before fresh install:"
+      while read -r s; do [[ -n "${s}" ]] && detail "  ${s}"; done <<< "${secrets}"
+    else
+      pass "No AAP-related podman secrets present"
+    fi
+  fi
+}
+
 # ----------------------------- common checks -------------------------------
 common_checks() {
   check_hostname
@@ -553,85 +1078,92 @@ common_checks() {
 
   check_selinux
 
-  section "Systemd user units (AAP quadlets)"
-  if have systemctl; then
-    local failed
-    failed="$(systemctl --user --failed --no-legend 2>/dev/null | awk '{print $1}')"
-    if [[ -n "${failed}" ]]; then
-      fail "Failed systemd --user units detected:"
-      while read -r u; do [[ -n "${u}" ]] && printf '           - %s\n' "${u}"; done <<< "${failed}"
+  if [[ "${PREINSTALL}" -eq 1 ]]; then
+    check_preinstall_state
+  else
+    section "Systemd user units (AAP quadlets)"
+    if have systemctl; then
+      local failed
+      failed="$(systemctl --user --failed --no-legend 2>/dev/null | awk '{print $1}')"
+      if [[ -n "${failed}" ]]; then
+        fail "Failed systemd --user units detected:"
+        while read -r u; do [[ -n "${u}" ]] && printf '           - %s\n' "${u}"; done <<< "${failed}"
+      else
+        pass "No failed systemd --user units"
+      fi
+      if [[ "${VERBOSE}" -eq 1 ]]; then
+        detail "AAP-related units:"
+        systemctl --user list-units --type=service --no-legend 2>/dev/null \
+          | grep -iE 'automation|receptor|postgres|redis|pulp|gateway|eda' \
+          | while read -r line; do detail "  ${line}"; done
+      fi
     else
-      pass "No failed systemd --user units"
+      info "systemctl not available; skipping unit check"
     fi
+
+    section "Containers"
+    local total running
+    total="$(podman ps -a --format '{{.Names}}' 2>/dev/null | grep -c . || true)"
+    running="$(podman ps    --format '{{.Names}}' 2>/dev/null | grep -c . || true)"
+    if [[ "${total}" -eq 0 ]]; then
+      fail "No containers found at all — is this node provisioned?"
+    else
+      info "${running}/${total} containers running"
+    fi
+
+    # Containers that exist but are not running.
+    local stopped
+    stopped="$(podman ps -a --filter 'status=exited' --filter 'status=created' \
+                --format '{{.Names}} ({{.Status}})' 2>/dev/null)"
+    if [[ -n "${stopped}" ]]; then
+      while read -r line; do [[ -n "${line}" ]] && fail "Not running: ${line}"; done <<< "${stopped}"
+    else
+      [[ "${total}" -gt 0 ]] && pass "No exited/created (stopped) containers"
+    fi
+
+    # Unhealthy containers (those with a healthcheck reporting unhealthy).
+    local unhealthy
+    unhealthy="$(podman ps --format '{{.Names}} {{.Status}}' 2>/dev/null | grep -i 'unhealthy' || true)"
+    if [[ -n "${unhealthy}" ]]; then
+      while read -r line; do [[ -n "${line}" ]] && fail "Unhealthy: ${line}"; done <<< "${unhealthy}"
+    else
+      pass "No containers reporting (unhealthy)"
+    fi
+
+    # Restart loops.
+    while read -r name; do
+      [[ -z "${name}" ]] && continue
+      local rc; rc="$(podman inspect --format '{{.RestartCount}}' "${name}" 2>/dev/null || echo 0)"
+      [[ -z "${rc}" ]] && rc=0
+      if [[ "${rc}" -ge 5 ]]; then warn "${name} has restarted ${rc} times (possible crash loop)"; fi
+    done <<< "$(podman ps --format '{{.Names}}' 2>/dev/null)"
+
     if [[ "${VERBOSE}" -eq 1 ]]; then
-      detail "AAP-related units:"
-      systemctl --user list-units --type=service --no-legend 2>/dev/null \
-        | grep -iE 'automation|receptor|postgres|redis|pulp|gateway|eda' \
+      detail "Full container list:"
+      podman ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null \
         | while read -r line; do detail "  ${line}"; done
     fi
-  else
-    info "systemctl not available; skipping unit check"
+
+    section "Podman secrets"
+    # Required secrets are validated per node type with 'podman secret exists'
+    # (exit 0 = present). Secret-key mismatches/absences cause Fernet InvalidToken
+    # errors on gateway preference init, so each expected secret must be present.
+    if podman secret ls >/dev/null 2>&1; then
+      local total_secrets
+      total_secrets="$(podman secret ls --format '{{.Name}}' 2>/dev/null | grep -c . || true)"
+      info "${total_secrets} podman secret(s) defined for this user"
+      [[ "${VERBOSE}" -eq 1 ]] && podman secret ls --format '{{.Name}}' 2>/dev/null \
+        | while read -r s; do detail "  ${s}"; done
+      validate_secrets
+    else
+      fail "Cannot enumerate podman secrets for this user — secret validation skipped"
+    fi
+
+    scan_logs_common
   fi
 
-  section "Containers"
-  local total running
-  total="$(podman ps -a --format '{{.Names}}' 2>/dev/null | grep -c . || true)"
-  running="$(podman ps    --format '{{.Names}}' 2>/dev/null | grep -c . || true)"
-  if [[ "${total}" -eq 0 ]]; then
-    fail "No containers found at all — is this node provisioned?"
-  else
-    info "${running}/${total} containers running"
-  fi
-
-  # Containers that exist but are not running.
-  local stopped
-  stopped="$(podman ps -a --filter 'status=exited' --filter 'status=created' \
-              --format '{{.Names}} ({{.Status}})' 2>/dev/null)"
-  if [[ -n "${stopped}" ]]; then
-    while read -r line; do [[ -n "${line}" ]] && fail "Not running: ${line}"; done <<< "${stopped}"
-  else
-    [[ "${total}" -gt 0 ]] && pass "No exited/created (stopped) containers"
-  fi
-
-  # Unhealthy containers (those with a healthcheck reporting unhealthy).
-  local unhealthy
-  unhealthy="$(podman ps --format '{{.Names}} {{.Status}}' 2>/dev/null | grep -i 'unhealthy' || true)"
-  if [[ -n "${unhealthy}" ]]; then
-    while read -r line; do [[ -n "${line}" ]] && fail "Unhealthy: ${line}"; done <<< "${unhealthy}"
-  else
-    pass "No containers reporting (unhealthy)"
-  fi
-
-  # Restart loops.
-  while read -r name; do
-    [[ -z "${name}" ]] && continue
-    local rc; rc="$(podman inspect --format '{{.RestartCount}}' "${name}" 2>/dev/null || echo 0)"
-    [[ -z "${rc}" ]] && rc=0
-    if [[ "${rc}" -ge 5 ]]; then warn "${name} has restarted ${rc} times (possible crash loop)"; fi
-  done <<< "$(podman ps --format '{{.Names}}' 2>/dev/null)"
-
-  if [[ "${VERBOSE}" -eq 1 ]]; then
-    detail "Full container list:"
-    podman ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null \
-      | while read -r line; do detail "  ${line}"; done
-  fi
-
-  section "Podman secrets"
-  # Required secrets are validated per node type with 'podman secret exists'
-  # (exit 0 = present). Secret-key mismatches/absences cause Fernet InvalidToken
-  # errors on gateway preference init, so each expected secret must be present.
-  if podman secret ls >/dev/null 2>&1; then
-    local total_secrets
-    total_secrets="$(podman secret ls --format '{{.Name}}' 2>/dev/null | grep -c . || true)"
-    info "${total_secrets} podman secret(s) defined for this user"
-    [[ "${VERBOSE}" -eq 1 ]] && podman secret ls --format '{{.Name}}' 2>/dev/null \
-      | while read -r s; do detail "  ${s}"; done
-    validate_secrets
-  else
-    fail "Cannot enumerate podman secrets for this user — secret validation skipped"
-  fi
-
-  scan_logs_common
+  collect_host_profile
+  report_host_profile_info
 }
 
 # Validate the podman secrets expected for this node type. Uses
@@ -656,6 +1188,14 @@ validate_secrets() {
     execution_nodes)
       info "Execution nodes carry no application secrets (Receptor uses TLS certs) — no podman secrets to validate."
       return ;;
+    hop_nodes)
+      info "Hop nodes carry no application secrets (Receptor uses TLS certs) — no podman secrets to validate."
+      return ;;
+    database)
+      expected=("${SECRETS_DATABASE[@]}") ;;
+    redis)
+      info "Dedicated Redis hosts carry no application podman secrets — no podman secrets to validate."
+      return ;;
     aio)        expected=("${dbg[@]}" "${SECRETS_GATEWAY[@]}" \
                           "${SECRETS_CONTROLLER[@]}" "${SECRETS_EDA[@]}" "${SECRETS_HUB[@]}") ;;
   esac
@@ -678,16 +1218,33 @@ scan_logs_common() {
   section "Log error scan (last ${LOG_LINES} lines/container)"
   local pattern='error|critical|traceback|fatal|invalidtoken|connection refused|could not connect'
   local any=0
+  local max_display=5
+  [[ "${VERBOSE}" -eq 1 ]] && max_display=20
+
   while read -r c; do
     [[ -z "${c}" ]] && continue
-    local hits
-    hits="$(podman logs --tail "${LOG_LINES}" "${c}" 2>&1 | grep -icE "${pattern}" || true)"
-    if [[ "${hits}" -gt 0 ]]; then
-      any=1
-      warn "${c}: ${hits} error-like line(s) in recent logs"
+    local log matching hits shown line
+    log="$(podman logs --tail "${LOG_LINES}" "${c}" 2>&1)"
+    matching="$(printf '%s\n' "${log}" | grep -iE "${pattern}" || true)"
+    [[ -z "${matching}" ]] && continue
+    hits="$(printf '%s\n' "${matching}" | grep -c . || true)"
+    any=1
+    warn "${c}: ${hits} error-like line(s) in recent logs"
+    shown=0
+    while IFS= read -r line; do
+      [[ -z "${line}" ]] && continue
+      [[ "${shown}" -ge "${max_display}" ]] && break
+      if [[ "${#line}" -gt 300 ]]; then
+        line="${line:0:297}..."
+      fi
+      printf '         %s\n' "${line}"
+      shown=$((shown + 1))
+    done <<< "${matching}"
+    if [[ "${hits}" -gt "${max_display}" ]]; then
       if [[ "${VERBOSE}" -eq 1 ]]; then
-        podman logs --tail "${LOG_LINES}" "${c}" 2>&1 | grep -iE "${pattern}" | tail -n 5 \
-          | while read -r l; do detail "  ${l}"; done
+        info "${c}: showing ${max_display} of ${hits} matching line(s)"
+      else
+        info "${c}: showing ${max_display} of ${hits} matching line(s) — use --verbose for more"
       fi
     fi
   done <<< "$(find_containers 'automation|gateway|controller|pulp|hub|receptor|postgres|redis|eda')"
@@ -695,49 +1252,853 @@ scan_logs_common() {
 }
 
 # ----------------------------- shared probes -------------------------------
-check_redis() {
-  local c; c="$(find_container 'redis')"
-
-  # Local Redis container.
-  if [[ -n "${c}" ]]; then
-    pass "Redis container present (${c})"
-    return
+redis_ping_check() {
+  local c="${1:-}"
+  if [[ -n "${c}" ]] && exec_in "${c}" redis-cli ping 2>/dev/null | grep -qiE '^PONG'; then
+    pass "Redis container responding to PING (${c})"
+    return 0
   fi
+  if have redis-cli && [[ -n "${REDIS_HOST}" ]]; then
+    if redis-cli -h "${REDIS_HOST}" -p "${REDIS_PORT}" ping 2>/dev/null | grep -qiE '^PONG'; then
+      pass "External Redis responding to PING at ${REDIS_HOST}:${REDIS_PORT}"
+      return 0
+    fi
+    warn "Redis at ${REDIS_HOST}:${REDIS_PORT} reachable but PING did not return PONG"
+    return 1
+  fi
+  info "redis-cli not available — TCP reachability only for Redis"
+  return 0
+}
 
-  # No local container: Redis is external/managed (or runs on another node).
-  info "No local Redis container — Redis is external/managed"
-  if [[ -n "${REDIS_HOST}" ]]; then
-    check_tcp_reachable "External Redis" "${REDIS_HOST}" "${REDIS_PORT}"
+check_redis_cluster_bus() {
+  [[ "${REDIS_MODE:-}" != "cluster" ]] && return 0
+  if have ss && port_listening 16379; then
+    pass "Redis cluster bus listening on 16379/tcp"
   else
-    info "Pass --redis-host HOST[:PORT] to test reachability to the external Redis (default port 6379)"
+    fail "REDIS_MODE=cluster but cluster bus 16379/tcp not listening"
   fi
 }
 
-check_postgres() {
-  local c; c="$(find_container 'postgres')"
+check_redis() {
+  local c; c="$(find_container 'redis')"
 
-  # Local managed PostgreSQL container.
-  if [[ -n "${c}" ]]; then
-    if exec_in "${c}" pg_isready >/dev/null 2>&1; then
-      pass "PostgreSQL (${c}) accepting connections"
-      if [[ "${VERBOSE}" -eq 1 ]]; then
-        local conns
-        conns="$(exec_in "${c}" psql -tAc 'SELECT count(*) FROM pg_stat_activity;' 2>/dev/null)"
-        [[ -n "${conns}" ]] && detail "Active backends: ${conns}"
-      fi
-    else
-      fail "PostgreSQL (${c}) not ready (pg_isready failed)"
+  if [[ -n "${c}" && "${REDIS_EXTERNAL}" -eq 0 ]]; then
+    pass "Redis container present (${c})"
+    redis_ping_check "${c}"
+    if [[ "${REDIS_MODE:-}" == "cluster" ]]; then
+      check_redis_cluster_bus
+    elif have ss && port_listening 16379; then
+      info "Redis cluster bus 16379/tcp listening — REDIS_MODE is not cluster"
     fi
     return
   fi
 
-  # No local container: the database is external/managed.
-  info "No local PostgreSQL container — database is external/managed"
-  if [[ -n "${DB_HOST}" ]]; then
-    check_tcp_reachable "External PostgreSQL" "${DB_HOST}" "${DB_PORT}"
+  info "Redis is external/managed (REDIS_MODE=${REDIS_MODE:-unknown})"
+  if [[ -n "${REDIS_HOST}" ]]; then
+    check_tcp_reachable "External Redis" "${REDIS_HOST}" "${REDIS_PORT}"
+    redis_ping_check ""
+  elif [[ "${REDIS_MODE:-}" == "standalone" ]]; then
+    warn "No Redis host resolved — for REDIS_MODE=standalone the installer defaults to the first [automationgateway] host"
   else
-    info "Pass --db-host HOST[:PORT] to test reachability to the external database (default port 5432)"
+    info "Set inventory gateway_redis_host, eda_redis_host, redis_host, or pass --redis-host HOST[:PORT]"
   fi
+}
+
+check_redis_placement() {
+  local strays
+  strays="$(find_containers 'gateway|controller|pulp|hub|eda|postgres|receptor' || true)"
+  if [[ -n "${strays}" ]]; then
+    warn "Found non-Redis service containers on dedicated Redis host:"
+    echo "${strays}" | while read -r s; do [[ -n "${s}" ]] && printf '           - %s\n' "${s}"; done
+  else
+    pass "No misplaced AAP application containers on Redis host"
+  fi
+}
+
+check_redis_node() {
+  section "Dedicated Redis host role checks"
+
+  local c; c="$(find_container 'redis')"
+  if [[ -n "${c}" ]]; then
+    pass "Redis container present (${c})"
+  else
+    fail "No Redis container found on dedicated Redis host"
+    return
+  fi
+
+  check_redis_placement
+
+  if have ss && port_listening "${REDIS_PORT}"; then
+    pass "Listening on ${REDIS_PORT}/tcp (Redis)"
+  else
+    fail "Not listening on ${REDIS_PORT}/tcp (Redis required for nodetype 'redis')"
+  fi
+
+  redis_ping_check "${c}"
+
+  if [[ "${REDIS_MODE:-}" == "cluster" ]]; then
+    check_redis_cluster_bus
+  else
+    info "Redis mode: ${REDIS_MODE:-standalone}"
+    if have ss && port_listening 16379; then
+      info "Redis cluster bus 16379/tcp listening — REDIS_MODE is not cluster"
+    fi
+  fi
+}
+
+# Resolve PostgreSQL admin credentials from installer inventory (supports both
+# postgresql_admin_* and postgres_admin_* variable names).
+pg_admin_username() {
+  printf '%s' "${postgresql_admin_username:-${postgres_admin_username:-}}"
+}
+
+pg_admin_password() {
+  printf '%s' "${postgresql_admin_password:-${postgres_admin_password:-}}"
+}
+
+# External/managed databases configured with admin credentials are provisioned
+# by the installer — skip settings, hstore, and owner validation in that case.
+pg_skip_provisioned_db_checks() {
+  [[ -n "$(pg_admin_username)" && -n "$(pg_admin_password)" ]]
+}
+
+pg_should_check_all_databases() {
+  case "${NODETYPE}" in
+    automationgateway|aio) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+pg_maybe_check_version() {
+  case "${NODETYPE}" in
+    automationgateway|aio) pg_check_version ;;
+  esac
+}
+
+pg_maybe_check_all_aap_databases() {
+  [[ "${AAP_ALL_DBS_CHECKED}" -eq 1 ]] && return 0
+  pg_should_check_all_databases || return 0
+  [[ "${PG_EXEC_MODE}" != "host" && "${PG_EXEC_MODE}" != "container" ]] && return 0
+
+  section "PostgreSQL AAP component databases"
+  pg_check_all_aap_databases
+  AAP_ALL_DBS_CHECKED=1
+}
+
+check_postgres() {
+  section "PostgreSQL"
+
+  if ! pg_init_context; then
+    return
+  fi
+
+  if ! pg_check_ready; then
+    return
+  fi
+
+  pg_maybe_check_version
+  if pg_skip_provisioned_db_checks; then
+    info "PostgreSQL admin credentials supplied — skipping server settings, hstore, and database owner checks"
+  else
+    pg_check_server_settings
+  fi
+  pg_check_component_database
+  if pg_should_check_hstore && ! pg_skip_provisioned_db_checks; then
+    pg_check_hstore_extension
+  fi
+  pg_maybe_check_all_aap_databases
+}
+
+# Default component database/user names for containerized AAP when inventory vars
+# are not supplied (installer-managed databases).
+pg_default_database() {
+  case "${1}" in
+    automationgateway)        printf '%s' "gateway" ;;
+    automationcontroller)     printf '%s' "awx" ;;
+    automationhub)            printf '%s' "pulp" ;;
+    automationeda|automationedacontroller) printf '%s' "eda" ;;
+    *)                        printf '%s' "postgres" ;;
+  esac
+}
+
+pg_default_username() {
+  pg_default_database "${1}"
+}
+
+# Resolve execution mode and connection parameters for PostgreSQL probes.
+pg_init_context() {
+  PG_EXEC_MODE=""
+  PG_CONTAINER="$(find_container 'postgres')"
+
+  if [[ "${NODETYPE}" == "database" ]]; then
+    if [[ -z "${PG_CONTAINER}" ]]; then
+      fail "No PostgreSQL container found on dedicated database host"
+      return 1
+    fi
+    PG_EXEC_MODE="container"
+    PG_USERNAME="$(pg_admin_username)"
+    [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="postgres"
+    PG_DATABASE="postgres"
+    info "PostgreSQL mode: dedicated database host (${PG_CONTAINER})"
+    return 0
+  fi
+
+  local db_user db_name
+  db_name="${PG_DATABASE}"
+  db_user="${PG_USERNAME}"
+  [[ -z "${db_name}" ]] && db_name="$(pg_default_database "${NODETYPE}")"
+  [[ -z "${db_user}" ]] && db_user="$(pg_default_username "${NODETYPE}")"
+  PG_DATABASE="${db_name}"
+  PG_USERNAME="${db_user}"
+
+  if [[ -n "${PG_CONTAINER}" && "${EXTERNAL_DB}" -eq 0 ]]; then
+    PG_EXEC_MODE="container"
+    info "PostgreSQL mode: installer-managed container (${PG_CONTAINER})"
+    return 0
+  fi
+
+  if [[ -n "${DB_HOST}" ]]; then
+    if have psql; then
+      PG_EXEC_MODE="host"
+      info "PostgreSQL mode: external/customer-provided (${DB_HOST}:${DB_PORT})"
+      return 0
+    fi
+    info "No local PostgreSQL container and 'psql' not on PATH — TCP reachability only"
+    info "Install the PostgreSQL client (postgresql) or run this check from the database host"
+    check_tcp_reachable "External PostgreSQL" "${DB_HOST}" "${DB_PORT}"
+    return 1
+  fi
+
+  if [[ -n "${PG_CONTAINER}" ]]; then
+    PG_EXEC_MODE="container"
+    info "PostgreSQL mode: local container (${PG_CONTAINER})"
+    return 0
+  fi
+
+  info "No PostgreSQL target — set inventory *_pg_host or pass --db-host HOST[:PORT]"
+  return 1
+}
+
+# Run psql and print the first field of the first row (-Atqc).
+pg_run_sql() {
+  local sql="$1"
+  local db="${2:-postgres}"
+  local user="${3:-}"
+  local out rc=0 pass=""
+
+  [[ -z "${user}" ]] && user="${PG_USERNAME:-postgres}"
+
+  local admin_user admin_pass
+  admin_user="$(pg_admin_username)"
+  admin_pass="$(pg_admin_password)"
+  [[ -z "${admin_user}" ]] && admin_user="postgres"
+
+  if [[ "${user}" == "postgres" || ( -n "${admin_user}" && "${user}" == "${admin_user}" ) ]]; then
+    pass="${admin_pass}"
+    [[ -z "${pass}" ]] && pass="${PG_PASSWORD}"
+  else
+    pass="${PG_PASSWORD}"
+  fi
+
+  if [[ "${PG_EXEC_MODE}" == "container" && -n "${PG_CONTAINER}" ]]; then
+    if [[ -n "${pass}" ]]; then
+      out="$(exec_in "${PG_CONTAINER}" env PGPASSWORD="${pass}" \
+        psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U "${user}" -d "${db}" -Atqc "${sql}" 2>/dev/null)" || rc=$?
+    else
+      out="$(exec_in "${PG_CONTAINER}" psql -v ON_ERROR_STOP=1 -U "${user}" -d "${db}" -Atqc "${sql}" 2>/dev/null)" || rc=$?
+    fi
+  elif [[ "${PG_EXEC_MODE}" == "host" && -n "${DB_HOST}" ]]; then
+    if [[ -n "${pass}" ]]; then
+      out="$(PGPASSWORD="${pass}" psql -v ON_ERROR_STOP=1 -h "${DB_HOST}" -p "${DB_PORT}" \
+        -U "${user}" -d "${db}" -Atqc "${sql}" 2>/dev/null)" || rc=$?
+    else
+      out="$(psql -v ON_ERROR_STOP=1 -h "${DB_HOST}" -p "${DB_PORT}" \
+        -U "${user}" -d "${db}" -Atqc "${sql}" 2>/dev/null)" || rc=$?
+    fi
+  else
+    return 1
+  fi
+
+  if [[ ${rc} -eq 0 ]]; then
+    printf '%s' "${out}"
+    return 0
+  fi
+  return ${rc}
+}
+
+# Run SQL as a specific component user/password (restores PG_* afterward).
+pg_run_sql_as() {
+  local user="$1" pass="$2" db="$3" sql="$4"
+  local saved_user="${PG_USERNAME}" saved_pass="${PG_PASSWORD}" out rc=0
+
+  PG_USERNAME="${user}"
+  PG_PASSWORD="${pass}"
+  out="$(pg_run_sql "${sql}" "${db}" "${user}")" || rc=$?
+  PG_USERNAME="${saved_user}"
+  PG_PASSWORD="${saved_pass}"
+
+  if [[ ${rc} -eq 0 ]]; then
+    printf '%s' "${out}"
+    return 0
+  fi
+  return ${rc}
+}
+
+pg_check_ready() {
+  if [[ "${PG_EXEC_MODE}" == "container" && -n "${PG_CONTAINER}" ]]; then
+    if exec_in "${PG_CONTAINER}" pg_isready -q >/dev/null 2>&1; then
+      pass "PostgreSQL (${PG_CONTAINER}) accepting connections (pg_isready)"
+      local conns max_conn
+      conns="$(pg_run_sql 'SELECT count(*) FROM pg_stat_activity;' postgres postgres 2>/dev/null)"
+      max_conn="$(pg_run_sql 'SHOW max_connections;' postgres postgres 2>/dev/null)"
+      if [[ "${conns}" =~ ^[0-9]+$ && "${max_conn}" =~ ^[0-9]+$ ]]; then
+        info "Active backends: ${conns} / ${max_conn} max_connections"
+      elif [[ "${VERBOSE}" -eq 1 && -n "${conns}" ]]; then
+        detail "Active backends: ${conns}"
+      fi
+      return 0
+    fi
+    fail "PostgreSQL (${PG_CONTAINER}) not ready (pg_isready failed)"
+    return 1
+  fi
+
+  if [[ "${PG_EXEC_MODE}" == "host" && -n "${DB_HOST}" ]]; then
+    if ! have timeout; then
+      warn "Cannot probe PostgreSQL readiness without 'timeout' — attempting SQL connect"
+    elif ! timeout 5 bash -c "exec 3<>/dev/tcp/${DB_HOST}/${DB_PORT}" 2>/dev/null; then
+      fail "External PostgreSQL ${DB_HOST}:${DB_PORT} not reachable (TCP)"
+      return 1
+    fi
+    if [[ -n "${PG_PASSWORD}" ]] \
+        && pg_run_sql 'SELECT 1;' "${PG_DATABASE}" "${PG_USERNAME}" >/dev/null 2>&1; then
+      pass "External PostgreSQL ${DB_HOST}:${DB_PORT} accepting SQL for '${PG_USERNAME}@${PG_DATABASE}'"
+      return 0
+    fi
+    if pg_run_sql 'SELECT 1;' postgres postgres >/dev/null 2>&1; then
+      pass "External PostgreSQL ${DB_HOST}:${DB_PORT} accepting SQL connections"
+      return 0
+    fi
+    if [[ -n "${PG_PASSWORD}" ]]; then
+      fail "PostgreSQL ${DB_HOST}:${DB_PORT} reachable but SQL auth/connect failed for user '${PG_USERNAME}' database '${PG_DATABASE}'"
+    else
+      fail "PostgreSQL ${DB_HOST}:${DB_PORT} reachable but SQL connect failed — pass --pg-username/--pg-password or set inventory *_pg_* variables"
+    fi
+    return 1
+  fi
+
+  return 1
+}
+
+# Convert PostgreSQL memory settings (e.g. 128MB, 16384kB) to megabytes (integer).
+pg_setting_to_mb() {
+  local val="$1" n u
+  val="$(echo "${val}" | tr -d '[:space:]')"
+  if [[ "${val}" =~ ^([0-9]+)([kKmMgG]?[bB]?)$ ]]; then
+    n="${BASH_REMATCH[1]}"
+    u="${BASH_REMATCH[2],,}"
+    case "${u}" in
+      ""|b)   echo $(( (n + 1048575) / 1048576 )) ;;
+      kb)     echo $(( (n * 1024 + 1048575) / 1048576 )) ;;
+      mb)     echo "${n}" ;;
+      gb)     echo $(( n * 1024 )) ;;
+      *)      echo "" ;;
+    esac
+    return 0
+  fi
+  if [[ "${val}" =~ ^[0-9]+$ ]]; then
+    # SHOW may return 8kB blocks for some settings on older displays; treat as kB.
+    echo $(( (val * 8 + 1048575) / 1048576 ))
+    return 0
+  fi
+  echo ""
+}
+
+pg_host_mem_mb() {
+  if have free; then
+    free -m | awk '/^Mem:/{print $2}'
+    return 0
+  fi
+  if [[ -r /proc/meminfo ]]; then
+    awk '/^MemTotal:/{printf "%d\n", $2/1024}' /proc/meminfo
+    return 0
+  fi
+  echo ""
+}
+
+# Strict PostgreSQL tuning validation applies on dedicated DB hosts (and aio
+# with a local PostgreSQL container) where host RAM matches the database server.
+pg_should_validate_tuning() {
+  case "${NODETYPE}" in
+    database) return 0 ;;
+    aio) [[ "${PG_EXEC_MODE}" == "container" && -n "${PG_CONTAINER}" ]] && return 0 ;;
+  esac
+  return 1
+}
+
+pg_float_near() {
+  awk -v a="$1" -v b="$2" 'BEGIN{
+    if ((a+0) == 0 && (b+0) == 0) exit 0
+    d = (a+0) - (b+0); if (d < 0) d = -d
+    if (d <= 0.05 * ((a+0) > (b+0) ? (a+0) : (b+0)) + 0.0001) exit 0
+    exit 1
+  }'
+}
+
+# Compare memory settings with a relative tolerance band (percent of expected).
+# Prints: 0=match, 1=warn, 2=fail
+pg_memory_tolerance_rc() {
+  local actual="$1" expected="$2" warn_pct="${3:-5}" fail_pct="${4:-10}"
+  local diff max_warn max_fail
+  if [[ ! "${actual}" =~ ^[0-9]+$ || ! "${expected}" =~ ^[0-9]+$ || "${expected}" -eq 0 ]]; then
+    echo 2
+    return 0
+  fi
+  diff=$(( actual > expected ? actual - expected : expected - actual ))
+  max_warn=$(( expected * warn_pct / 100 )); [[ "${max_warn}" -lt 1 ]] && max_warn=1
+  max_fail=$(( expected * fail_pct / 100 )); [[ "${max_fail}" -lt 1 ]] && max_fail=1
+  if [[ "${diff}" -le "${max_warn}" ]]; then echo 0
+  elif [[ "${diff}" -le "${max_fail}" ]]; then echo 1
+  else echo 2
+  fi
+}
+
+pg_format_mb() {
+  local mb="$1"
+  [[ "${mb}" -ge 1024 ]] && printf '%dGB' $(( mb / 1024 )) || printf '%dMB' "${mb}"
+}
+
+# Validate a server setting against Red Hat / AAP PostgreSQL tuning guidance.
+pg_validate_setting() {
+  local name="$1" val="$2"
+  local mem_mb max_conn work_mb maint_mb shared_mb expected rc
+
+  if pg_should_validate_tuning; then
+    case "${name}" in
+      max_connections)
+        if [[ "${val}" == "${PG_EXPECTED_MAX_CONNECTIONS}" ]]; then
+          pass "max_connections=${val} (expected ${PG_EXPECTED_MAX_CONNECTIONS})"
+        else
+          fail "max_connections=${val} — expected ${PG_EXPECTED_MAX_CONNECTIONS}"
+        fi
+        return
+        ;;
+      effective_io_concurrency)
+        if [[ "${val}" == "${PG_EXPECTED_EFFECTIVE_IO_CONCURRENCY}" ]]; then
+          pass "effective_io_concurrency=${val} (expected ${PG_EXPECTED_EFFECTIVE_IO_CONCURRENCY})"
+        else
+          fail "effective_io_concurrency=${val} — expected ${PG_EXPECTED_EFFECTIVE_IO_CONCURRENCY}"
+        fi
+        return
+        ;;
+      random_page_cost)
+        if pg_float_near "${val}" "${PG_EXPECTED_RANDOM_PAGE_COST}"; then
+          pass "random_page_cost=${val} (expected ${PG_EXPECTED_RANDOM_PAGE_COST})"
+        else
+          fail "random_page_cost=${val} — expected ${PG_EXPECTED_RANDOM_PAGE_COST}"
+        fi
+        return
+        ;;
+      shared_buffers)
+        mem_mb="$(pg_host_mem_mb)"
+        shared_mb="$(pg_setting_to_mb "${val}")"
+        expected=$(( mem_mb * PG_EXPECTED_SHARED_BUFFERS_RAM_PCT / 100 ))
+        if [[ -z "${mem_mb}" || -z "${shared_mb}" || "${expected}" -eq 0 ]]; then
+          warn "shared_buffers=${val} — cannot validate (${PG_EXPECTED_SHARED_BUFFERS_RAM_PCT}% of RAM)"
+          return
+        fi
+        rc="$(pg_memory_tolerance_rc "${shared_mb}" "${expected}")"
+        case "${rc}" in
+          0) pass "shared_buffers=${val} (~${shared_mb}MB, expected ~$(pg_format_mb "${expected}") = ${PG_EXPECTED_SHARED_BUFFERS_RAM_PCT}% RAM)" ;;
+          1) warn "shared_buffers=${val} (~${shared_mb}MB) slightly off expected ~$(pg_format_mb "${expected}") (${PG_EXPECTED_SHARED_BUFFERS_RAM_PCT}% of ${mem_mb}MB RAM)" ;;
+          *) fail "shared_buffers=${val} (~${shared_mb}MB) — expected ~$(pg_format_mb "${expected}") (${PG_EXPECTED_SHARED_BUFFERS_RAM_PCT}% of ${mem_mb}MB RAM)" ;;
+        esac
+        return
+        ;;
+      work_mem)
+        mem_mb="$(pg_host_mem_mb)"
+        work_mb="$(pg_setting_to_mb "${val}")"
+        expected=$(( mem_mb * PG_EXPECTED_WORK_MEM_RAM_PCT / 100 / PG_EXPECTED_MAX_CONNECTIONS ))
+        [[ "${expected}" -lt 1 ]] && expected=1
+        if [[ -z "${mem_mb}" || -z "${work_mb}" ]]; then
+          warn "work_mem=${val} — cannot validate (${PG_EXPECTED_WORK_MEM_RAM_PCT}% RAM / max_connections)"
+          return
+        fi
+        rc="$(pg_memory_tolerance_rc "${work_mb}" "${expected}")"
+        case "${rc}" in
+          0) pass "work_mem=${val} (~${work_mb}MB, expected ~$(pg_format_mb "${expected}") = ${PG_EXPECTED_WORK_MEM_RAM_PCT}% RAM / ${PG_EXPECTED_MAX_CONNECTIONS} connections)" ;;
+          1) warn "work_mem=${val} (~${work_mb}MB) slightly off expected ~$(pg_format_mb "${expected}")" ;;
+          *) fail "work_mem=${val} (~${work_mb}MB) — expected ~$(pg_format_mb "${expected}") (${PG_EXPECTED_WORK_MEM_RAM_PCT}% of ${mem_mb}MB RAM / ${PG_EXPECTED_MAX_CONNECTIONS} max_connections)" ;;
+        esac
+        return
+        ;;
+      maintenance_work_mem)
+        mem_mb="$(pg_host_mem_mb)"
+        maint_mb="$(pg_setting_to_mb "${val}")"
+        expected=$(( mem_mb * PG_EXPECTED_MAINTENANCE_WORK_MEM_RAM_PCT / 100 ))
+        [[ "${expected}" -lt 1 ]] && expected=1
+        if [[ -z "${mem_mb}" || -z "${maint_mb}" ]]; then
+          warn "maintenance_work_mem=${val} — cannot validate (${PG_EXPECTED_MAINTENANCE_WORK_MEM_RAM_PCT}% of RAM)"
+          return
+        fi
+        rc="$(pg_memory_tolerance_rc "${maint_mb}" "${expected}")"
+        case "${rc}" in
+          0) pass "maintenance_work_mem=${val} (~${maint_mb}MB, expected ~$(pg_format_mb "${expected}") = ${PG_EXPECTED_MAINTENANCE_WORK_MEM_RAM_PCT}% RAM)" ;;
+          1) warn "maintenance_work_mem=${val} (~${maint_mb}MB) slightly off expected ~$(pg_format_mb "${expected}")" ;;
+          *) fail "maintenance_work_mem=${val} (~${maint_mb}MB) — expected ~$(pg_format_mb "${expected}") (${PG_EXPECTED_MAINTENANCE_WORK_MEM_RAM_PCT}% of ${mem_mb}MB RAM)" ;;
+        esac
+        return
+        ;;
+    esac
+  fi
+
+  case "${name}" in
+    password_encryption)
+      case "${val}" in
+        scram-sha-256) pass "password_encryption is scram-sha-256 (required by AAP)" ;;
+        md5)           warn "password_encryption is md5 — AAP requires SCRAM-SHA-256 for new deployments" ;;
+        *)             warn "password_encryption is '${val}' — expected scram-sha-256" ;;
+      esac
+      ;;
+    max_connections)
+      if [[ "${val}" =~ ^[0-9]+$ && "${val}" -lt "${PG_EXPECTED_MAX_CONNECTIONS}" ]]; then
+        warn "max_connections=${val} — dedicated AAP database hosts expect ${PG_EXPECTED_MAX_CONNECTIONS}"
+      fi
+      ;;
+    shared_buffers|work_mem|maintenance_work_mem|random_page_cost|effective_io_concurrency)
+      ;;
+    config_file|data_directory)
+      [[ -z "${val}" ]] && fail "PostgreSQL ${name} is empty"
+      ;;
+    maintenance_io_concurrency)
+      [[ -z "${val}" ]] && warn "PostgreSQL ${name} is empty"
+      ;;
+  esac
+}
+
+pg_check_server_settings() {
+  if pg_skip_provisioned_db_checks; then
+    return 0
+  fi
+
+  local setting val
+  local -a settings=(
+    config_file
+    data_directory
+    max_connections
+    password_encryption
+    shared_buffers
+    work_mem
+    maintenance_work_mem
+    random_page_cost
+    effective_io_concurrency
+    maintenance_io_concurrency
+  )
+
+  for setting in "${settings[@]}"; do
+    val="$(pg_run_sql "SHOW ${setting};" postgres postgres 2>/dev/null)"
+    if [[ -z "${val}" ]]; then
+      fail "Could not read PostgreSQL setting: ${setting}"
+      continue
+    fi
+    case "${setting}" in
+      max_connections|effective_io_concurrency|random_page_cost|shared_buffers|work_mem|maintenance_work_mem)
+        if pg_should_validate_tuning; then
+          pg_validate_setting "${setting}" "${val}"
+          continue
+        fi
+        ;;
+    esac
+    pass "PostgreSQL ${setting}=${val}"
+    pg_validate_setting "${setting}" "${val}"
+  done
+
+  # ICU support is required for external databases (Red Hat PostgreSQL requirements).
+  if [[ "${PG_EXEC_MODE}" == "host" || "${DB_EXTERNAL}" -eq 1 ]]; then
+    local icu_count
+    icu_count="$(pg_run_sql "SELECT count(*) FROM pg_collation WHERE collprovider = 'i' AND collname ILIKE '%icu' LIMIT 5;" postgres postgres 2>/dev/null)"
+    if [[ "${icu_count}" =~ ^[0-9]+$ && "${icu_count}" -gt 0 ]]; then
+      pass "PostgreSQL ICU collations available (${icu_count} sample(s))"
+    elif [[ -n "${icu_count}" ]]; then
+      fail "PostgreSQL ICU support not detected — required for AAP external databases"
+    else
+      warn "Could not verify PostgreSQL ICU support"
+    fi
+  fi
+}
+
+pg_check_component_database() {
+  [[ -z "${PG_DATABASE}" || -z "${PG_USERNAME}" ]] && return 0
+
+  local exists
+  exists="$(pg_run_sql "SELECT 1 FROM pg_database WHERE datname='${PG_DATABASE//\'/\'\'}' LIMIT 1;" postgres postgres 2>/dev/null)"
+  if [[ "${exists}" != "1" ]]; then
+    fail "Database '${PG_DATABASE}' does not exist on the server (pre-create or verify inventory *_pg_database)"
+    return 1
+  fi
+  pass "Database '${PG_DATABASE}' exists"
+
+  if pg_run_sql 'SELECT 1;' "${PG_DATABASE}" "${PG_USERNAME}" >/dev/null 2>&1; then
+    pass "User '${PG_USERNAME}' can connect to database '${PG_DATABASE}'"
+  elif [[ -n "${PG_PASSWORD}" ]]; then
+    fail "User '${PG_USERNAME}' cannot connect to database '${PG_DATABASE}' — check *_pg_username/*_pg_password inventory"
+  else
+    warn "Cannot verify '${PG_USERNAME}' access to '${PG_DATABASE}' without inventory *_pg_password or --pg-password"
+  fi
+}
+
+pg_should_check_hstore() {
+  case "${NODETYPE}" in
+    automationhub|aio|database) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Hub migrations require the hstore extension (Red Hat PostgreSQL requirements).
+pg_check_hstore_extension() {
+  if pg_skip_provisioned_db_checks; then
+    return 0
+  fi
+
+  local hub_db hub_user
+  hub_db="$(pg_default_database automationhub)"
+  hub_user="$(pg_default_username automationhub)"
+  if [[ "${NODETYPE}" == "automationhub" ]]; then
+    [[ -n "${PG_DATABASE}" ]] && hub_db="${PG_DATABASE}"
+    [[ -n "${PG_USERNAME}" ]] && hub_user="${PG_USERNAME}"
+  fi
+
+  local installed avail_name avail_default avail_installed
+  installed="$(pg_run_sql "SELECT extversion FROM pg_extension WHERE extname='hstore';" "${hub_db}" "${hub_user}" 2>/dev/null)"
+  if [[ -n "${installed}" ]]; then
+    pass "hstore extension installed in '${hub_db}' (version ${installed})"
+    return 0
+  fi
+
+  # Fall back to superuser/postgres catalog if component user cannot read extensions.
+  installed="$(pg_run_sql "SELECT extversion FROM pg_extension WHERE extname='hstore';" "${hub_db}" postgres 2>/dev/null)"
+  if [[ -n "${installed}" ]]; then
+    pass "hstore extension installed in '${hub_db}' (version ${installed})"
+    return 0
+  fi
+
+  avail_name="$(pg_run_sql "SELECT name FROM pg_available_extensions WHERE name='hstore';" "${hub_db}" postgres 2>/dev/null)"
+  if [[ "${avail_name}" != "hstore" ]]; then
+    fail "hstore extension not available on PostgreSQL server — install postgresql-contrib (required for Automation Hub)"
+    return 1
+  fi
+
+  avail_default="$(pg_run_sql "SELECT default_version FROM pg_available_extensions WHERE name='hstore';" "${hub_db}" postgres 2>/dev/null)"
+  avail_installed="$(pg_run_sql "SELECT installed_version FROM pg_available_extensions WHERE name='hstore';" "${hub_db}" postgres 2>/dev/null)"
+  if [[ -n "${avail_installed}" && "${avail_installed}" != "null" ]]; then
+    pass "hstore available and installed in '${hub_db}' (version ${avail_installed})"
+    return 0
+  fi
+
+  fail "hstore is available (default ${avail_default:-?}) but NOT installed in '${hub_db}' — run: CREATE EXTENSION hstore;"
+}
+
+pg_default_for_component() {
+  local component="$1" field="$2" val=""
+  case "${field}" in
+    database)
+      case "${component}" in
+        gateway)    printf '%s' 'gateway' ;;
+        controller) printf '%s' 'awx' ;;
+        hub)        printf '%s' 'pulp' ;;
+        eda)        printf '%s' 'eda' ;;
+      esac
+      ;;
+    username)
+      pg_default_for_component "${component}" database
+      ;;
+  esac
+}
+
+pg_component_setting() {
+  local component="$1" field="$2" default_val="" val=""
+  local varname="${component}_pg_${field}"
+  val="${!varname:-}"
+  if [[ -n "${val}" ]]; then
+    printf '%s' "${val}"
+    return 0
+  fi
+  default_val="$(pg_default_for_component "${component}" "${field}")"
+  printf '%s' "${default_val}"
+}
+
+pg_check_version() {
+  local ver major
+  ver="$(pg_run_sql 'SHOW server_version;' postgres postgres 2>/dev/null)"
+  [[ -z "${ver}" ]] && { warn "Could not read PostgreSQL server_version"; return; }
+  major="${ver%%.*}"
+  if [[ "${major}" =~ ^[0-9]+$ && "${major}" -ge 15 ]]; then
+    pass "PostgreSQL version ${ver} (AAP 2.6 requires 15+)"
+  else
+    fail "PostgreSQL version '${ver}' — AAP 2.6 requires PostgreSQL 15 or newer"
+  fi
+}
+
+pg_check_connection_limits() {
+  local max_conn active pct reserved
+  max_conn="$(pg_run_sql 'SHOW max_connections;' postgres postgres 2>/dev/null)"
+  active="$(pg_run_sql "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid();" postgres postgres 2>/dev/null)"
+  reserved="$(pg_run_sql "SELECT setting::int FROM pg_settings WHERE name='superuser_reserved_connections';" postgres postgres 2>/dev/null)"
+
+  if [[ ! "${max_conn}" =~ ^[0-9]+$ || ! "${active}" =~ ^[0-9]+$ ]]; then
+    warn "Could not evaluate PostgreSQL connection usage"
+    return
+  fi
+
+  [[ ! "${reserved}" =~ ^[0-9]+$ ]] && reserved=3
+  pct=$(( active * 100 / max_conn ))
+  if [[ "${active}" -ge $(( max_conn - reserved )) ]]; then
+    fail "PostgreSQL connection slots nearly exhausted: ${active}/${max_conn} in use (reserved for superuser: ${reserved})"
+  elif [[ "${pct}" -ge 90 ]]; then
+    warn "PostgreSQL connection usage high: ${active}/${max_conn} (${pct}%)"
+  elif [[ "${pct}" -ge 80 ]]; then
+    warn "PostgreSQL connection usage elevated: ${active}/${max_conn} (${pct}%)"
+  else
+    pass "PostgreSQL connection usage healthy: ${active}/${max_conn} (${pct}%)"
+  fi
+}
+
+pg_check_replication() {
+  local role replicas max_lag lag_bytes
+  role="$(pg_run_sql "SELECT CASE WHEN pg_is_in_recovery() THEN 'standby' ELSE 'primary' END;" postgres postgres 2>/dev/null)"
+  [[ -z "${role}" ]] && { info "Replication status unavailable"; return; }
+
+  if [[ "${role}" == "standby" ]]; then
+    pass "PostgreSQL role: standby (recovery mode)"
+    lag_bytes="$(pg_run_sql "SELECT COALESCE(pg_last_wal_replay_lsn() - pg_last_wal_receive_lsn(), 0);" postgres postgres 2>/dev/null)"
+    if [[ "${lag_bytes}" =~ ^-?[0-9]+$ && "${lag_bytes}" -gt 1048576 ]]; then
+      warn "Standby replication replay lag is ${lag_bytes} bytes — investigate streaming replication"
+    elif [[ "${lag_bytes}" =~ ^-?[0-9]+$ ]]; then
+      pass "Standby replication replay lag is low (${lag_bytes} bytes)"
+    fi
+    return
+  fi
+
+  pass "PostgreSQL role: primary"
+  replicas="$(pg_run_sql 'SELECT count(*) FROM pg_stat_replication;' postgres postgres 2>/dev/null)"
+  if [[ ! "${replicas}" =~ ^[0-9]+$ ]]; then
+    info "Could not read pg_stat_replication"
+    return
+  fi
+  if [[ "${replicas}" -eq 0 ]]; then
+    info "No streaming replicas connected (single-node or async replication not configured)"
+    return
+  fi
+
+  pass "PostgreSQL streaming replication: ${replicas} connected replica(s)"
+  max_lag="$(pg_run_sql "SELECT COALESCE(max(pg_wal_lsn_diff(sent_lsn, replay_lsn)), 0) FROM pg_stat_replication;" postgres postgres 2>/dev/null)"
+  if [[ "${max_lag}" =~ ^[0-9]+$ ]]; then
+    if [[ "${max_lag}" -gt 104857600 ]]; then
+      warn "Replica WAL replay lag up to ${max_lag} bytes — investigate replication health"
+    else
+      pass "Replica WAL replay lag within bounds (max ${max_lag} bytes)"
+    fi
+  fi
+}
+
+pg_check_data_directory_disk() {
+  local datadir usep
+  datadir="$(pg_run_sql 'SHOW data_directory;' postgres postgres 2>/dev/null)"
+  [[ -z "${datadir}" ]] && { info "Could not read PostgreSQL data_directory for disk check"; return; }
+  [[ ! -d "${datadir}" ]] && { warn "PostgreSQL data_directory '${datadir}' is not accessible from this host"; return; }
+
+  usep="$(df -P "${datadir}" 2>/dev/null | awk 'NR==2{gsub("%","",$5); print $5}')"
+  [[ -z "${usep}" ]] && return
+  if   [[ "${usep}" -ge 90 ]]; then fail "PostgreSQL data directory ${datadir} is ${usep}% full"
+  elif [[ "${usep}" -ge 80 ]]; then warn "PostgreSQL data directory ${datadir} is ${usep}% full"
+  else pass "PostgreSQL data directory ${datadir} at ${usep}%"
+  fi
+}
+
+pg_check_aap_database_owner() {
+  local component="$1" db="$2" user="$3" owner=""
+
+  owner="$(pg_run_sql "SELECT pg_catalog.pg_get_userbyid(d.datdba) FROM pg_catalog.pg_database d WHERE d.datname='${db//\'/\'\'}';" postgres postgres 2>/dev/null)"
+  if [[ -z "${owner}" ]]; then
+    warn "Could not read owner for database '${db}' (${component})"
+    return 1
+  fi
+  if [[ "${owner}" == "${user}" ]]; then
+    pass "Database '${db}' (${component}) owner is '${owner}'"
+    return 0
+  fi
+  fail "Database '${db}' (${component}) owner is '${owner}' — expected '${user}' (${component}_pg_username)"
+  return 1
+}
+
+pg_check_all_aap_databases() {
+  local component db user pass exists
+  for component in gateway controller hub eda; do
+    db="$(pg_component_setting "${component}" database)"
+    user="$(pg_component_setting "${component}" username)"
+    pass="$(pg_component_setting "${component}" password)"
+
+    exists="$(pg_run_sql "SELECT 1 FROM pg_database WHERE datname='${db//\'/\'\'}' LIMIT 1;" postgres postgres 2>/dev/null)"
+    if [[ "${exists}" != "1" ]]; then
+      fail "AAP database '${db}' (${component}) does not exist on PostgreSQL server"
+      continue
+    fi
+    pass "AAP database '${db}' (${component}) exists"
+
+    if [[ -n "${pass}" ]] && pg_run_sql_as "${user}" "${pass}" "${db}" 'SELECT 1;' >/dev/null 2>&1; then
+      pass "AAP user '${user}' can connect to '${db}' (${component})"
+    elif [[ -n "${pass}" ]]; then
+      fail "AAP user '${user}' cannot connect to '${db}' (${component}) — check ${component}_pg_password"
+    else
+      warn "Cannot verify '${user}' access to '${db}' (${component}) without ${component}_pg_password in inventory"
+    fi
+
+    if ! pg_skip_provisioned_db_checks; then
+      pg_check_aap_database_owner "${component}" "${db}" "${user}"
+    fi
+  done
+}
+
+check_database_placement() {
+  local strays
+  strays="$(find_containers 'gateway|controller|pulp|hub|eda|redis|receptor' || true)"
+  if [[ -n "${strays}" ]]; then
+    warn "Found non-database service containers on dedicated database host:"
+    echo "${strays}" | while read -r s; do [[ -n "${s}" ]] && printf '           - %s\n' "${s}"; done
+  else
+    pass "No misplaced AAP application containers on database host"
+  fi
+}
+
+check_database() {
+  section "Dedicated database host role checks"
+
+  local pg; pg="$(find_container 'postgres')"
+  if [[ -n "${pg}" ]]; then
+    pass "PostgreSQL container present (${pg})"
+  else
+    fail "No PostgreSQL container found on database host"
+  fi
+
+  check_database_placement
+
+  if ! pg_init_context; then
+    return
+  fi
+  if ! pg_check_ready; then
+    return
+  fi
+
+  pg_check_version
+  if pg_skip_provisioned_db_checks; then
+    info "PostgreSQL admin credentials supplied — skipping server settings, hstore, and database owner checks"
+  else
+    pg_check_server_settings
+    pg_check_hstore_extension
+  fi
+  pg_check_connection_limits
+  pg_check_replication
+  pg_check_data_directory_disk
+  pg_check_all_aap_databases
 }
 
 # Generic TCP reachability test (node -> external service, e.g. the 5432/6379
@@ -762,6 +2123,158 @@ check_receptor() {
     return
   fi
   pass "Receptor container present (${c})"
+  [[ -n "${RECEPTOR_TYPE}" ]] && info "Mesh node role (receptor_type): ${RECEPTOR_TYPE}"
+
+  check_receptor_listener "${c}"
+  check_receptorctl_status "${c}"
+  check_receptor_mesh_connections
+  check_receptor_mesh_logs "${c}"
+}
+
+# Receptor mesh port (Table 4: 27199/tcp on controller, execution, and hop nodes).
+check_receptor_listener() {
+  local c="${1:-}"
+  if have ss && port_listening "${RECEPTOR_PORT}"; then
+    pass "Receptor listening on ${RECEPTOR_PORT}/tcp"
+    return
+  fi
+  if [[ -n "${c}" ]] && exec_in "${c}" sh -c "command -v ss >/dev/null && ss -tln 2>/dev/null | awk 'NR>1{print \$4}' | grep -qE '[:.]${RECEPTOR_PORT}\$'" >/dev/null 2>&1; then
+    warn "Receptor ${RECEPTOR_PORT}/tcp listening inside ${c} but not on the host — verify firewall/port publish for mesh peers"
+    return
+  fi
+  fail "Receptor not listening on ${RECEPTOR_PORT}/tcp (required for automation mesh)"
+}
+
+receptor_find_socket() {
+  local c="$1" sock
+  for sock in /var/run/receptor/receptor.sock /run/receptor/receptor.sock /var/run/awx-receptor/receptor.sock; do
+    if exec_in "${c}" test -S "${sock}" 2>/dev/null; then
+      printf '%s' "${sock}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+check_receptorctl_status() {
+  local c="$1" sock="" out="" json="" rc=0 conn_count="" route_count=""
+  if ! exec_in "${c}" sh -c 'command -v receptorctl >/dev/null 2>&1'; then
+    warn "receptorctl not found in ${c} — skipping mesh status"
+    return
+  fi
+  sock="$(receptor_find_socket "${c}" || true)"
+  if [[ -n "${sock}" ]]; then
+    out="$(exec_in "${c}" receptorctl --socket "${sock}" status 2>&1)" || rc=$?
+    json="$(exec_in "${c}" receptorctl --socket "${sock}" status --json 2>/dev/null || true)"
+  else
+    out="$(exec_in "${c}" receptorctl status 2>&1)" || rc=$?
+    json="$(exec_in "${c}" receptorctl status --json 2>/dev/null || true)"
+  fi
+  if [[ "${rc}" -ne 0 ]]; then
+    fail "receptorctl status failed in ${c}: ${out%%$'\n'*}"
+    return
+  fi
+  pass "receptorctl status succeeded (${c})"
+  [[ "${VERBOSE}" -eq 1 && -n "${out}" ]] && printf '%s\n' "${out}" | sed 's/^/         /'
+
+  if [[ -n "${json}" ]] && have python3; then
+    read -r conn_count route_count <<< "$(printf '%s' "${json}" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); sys.exit(0)
+conns = d.get("Connections") or d.get("connections") or []
+routes = d.get("RoutingTable") or d.get("routing_table") or d.get("Routes") or []
+if isinstance(conns, dict):
+    conns = list(conns.values())
+if isinstance(routes, dict):
+    routes = list(routes.values())
+print(len(conns) if isinstance(conns, list) else 0, len(routes) if isinstance(routes, list) else 0)
+' 2>/dev/null)"
+    if [[ "${conn_count}" =~ ^[0-9]+$ ]]; then
+      if [[ "${conn_count}" -gt 0 ]]; then
+        pass "Receptor mesh: ${conn_count} active connection(s) in receptorctl status"
+      else
+        warn "Receptor mesh: receptorctl reports 0 connections — node may be isolated from peers"
+      fi
+    fi
+    if [[ "${VERBOSE}" -eq 1 && "${route_count}" =~ ^[0-9]+$ && "${route_count}" -gt 0 ]]; then
+      detail "Receptor routing table has ${route_count} route(s)"
+    fi
+  fi
+}
+
+# ESTABLISHED TCP sessions on the receptor port indicate active mesh peering.
+check_receptor_mesh_connections() {
+  if ! have ss; then
+    info "ss not available — skipping receptor mesh TCP session check"
+    return
+  fi
+  local established
+  established="$(ss -H -tn state established "( sport = :${RECEPTOR_PORT} or dport = :${RECEPTOR_PORT} )" 2>/dev/null | wc -l | tr -d ' ')"
+  [[ -z "${established}" ]] && established=0
+  if [[ "${established}" -gt 0 ]]; then
+    pass "Receptor mesh: ${established} established TCP session(s) on port ${RECEPTOR_PORT}"
+    [[ "${VERBOSE}" -eq 1 ]] && ss -tn state established "( sport = :${RECEPTOR_PORT} or dport = :${RECEPTOR_PORT} )" 2>/dev/null \
+      | while read -r line; do [[ -n "${line}" ]] && detail "${line}"; done
+  else
+    warn "No established TCP sessions on receptor port ${RECEPTOR_PORT} — mesh peers may not be connected yet"
+  fi
+}
+
+check_receptor_mesh_logs() {
+  local c="$1"
+  local errs
+  errs="$(podman logs --tail "${LOG_LINES}" "${c}" 2>&1 \
+          | grep -ciE 'connection refused|backoff|failed to connect|tls handshake|no route to host|i/o timeout' || true)"
+  if [[ "${errs}" -gt 0 ]]; then
+    warn "Receptor log shows ${errs} mesh connection-problem line(s) — check peering/TLS/firewall on ${RECEPTOR_PORT}/tcp"
+  else
+    pass "No receptor mesh connection-error signatures in recent logs"
+  fi
+}
+
+# Mesh roles that run Ansible jobs must report capacity > 0 in the controller API.
+mesh_role_expects_capacity() {
+  case "${1}" in
+    hybrid|execution) return 0 ;;
+    control|hop)      return 1 ;;
+    *)                return 0 ;;
+  esac
+}
+
+# Validate inventory receptor_type matches how this node is being checked.
+validate_mesh_node_role() {
+  case "${NODETYPE}" in
+    automationcontroller)
+      case "${RECEPTOR_TYPE}" in
+        hybrid|control) pass "Controller mesh role '${RECEPTOR_TYPE}' matches nodetype automationcontroller" ;;
+        hop|execution)  fail "inventory receptor_type='${RECEPTOR_TYPE}' is invalid on an automationcontroller node (expected control or hybrid)" ;;
+      esac
+      ;;
+    execution_nodes)
+      [[ "${RECEPTOR_TYPE}" == "execution" ]] \
+        && pass "Execution mesh role matches nodetype execution_nodes" \
+        || fail "inventory receptor_type='${RECEPTOR_TYPE}' is invalid on an execution node (expected execution)"
+      ;;
+    hop_nodes)
+      [[ "${RECEPTOR_TYPE}" == "hop" ]] \
+        && pass "Hop mesh role matches nodetype hop_nodes" \
+        || fail "inventory receptor_type='${RECEPTOR_TYPE}' is invalid on a hop node (expected hop)"
+      ;;
+  esac
+}
+
+check_mesh_placement() {
+  local strays label="$1"
+  strays="$(find_containers 'gateway|controller-web|controller-task|pulp|hub|eda' || true)"
+  if [[ -n "${strays}" ]]; then
+    warn "Found control-plane containers that do not belong on a ${label} node:"
+    echo "${strays}" | while read -r s; do [[ -n "${s}" ]] && printf '           - %s\n' "${s}"; done
+  else
+    pass "No misplaced control-plane containers on this ${label} node"
+  fi
 }
 
 # Treat any HTTP status as "service is up"; only no-response is a failure.
@@ -874,16 +2387,16 @@ check_migrations() {
 
 # Controller instance + capacity health, which is also the control-plane's view
 # of the receptor mesh (every controller/hop/execution node and its capacity).
-# FAILs if the local node is disabled or has zero capacity (cannot run jobs).
+# Hybrid and execution nodes must have capacity > 0; control and hop nodes may be zero.
 check_controller_instances() {
-  local url; url="$(effective_api_host 8443)/api/controller/v2/instances/"
+  local url; url="$(effective_api_host "${CONTROLLER_NGINX_HTTPS_PORT}")/api/controller/v2/instances/"
   local code; code="$(http_code "${url}")"
   if [[ "${code}" =~ ^(401|403)$ && -z "${TOKEN}" ]]; then
-    info "Instance/capacity detail needs auth — pass --token to validate mesh capacity"
+    info "Instance/mesh detail needs auth — pass --token to validate mesh role and capacity"
     return
   fi
   if ! have python3; then
-    info "python3 not available — skipping instance/capacity parsing"
+    info "python3 not available — skipping instance/mesh parsing"
     return
   fi
   local json; json="$(curl -sk -m 10 "${AUTH_ARGS[@]}" "${url}" 2>/dev/null)"
@@ -916,46 +2429,35 @@ for i in res:
     NONE)   warn "Controller reports no instances"; return ;;
   esac
 
-  local node ntype enabled cap local_n found_local=0
+  local node ntype enabled cap local_n found_local=0 expects_cap=0
   while IFS=$'\t' read -r node ntype enabled cap local_n; do
     [[ -z "${node}" ]] && continue
     local msg="instance ${node} (${ntype}) enabled=${enabled} capacity=${cap}"
+    if mesh_role_expects_capacity "${ntype}"; then expects_cap=1; else expects_cap=0; fi
     if [[ "${local_n}" == "1" ]]; then
       found_local=1
-      if [[ "${enabled}" != "True" ]]; then
+      if [[ -n "${RECEPTOR_TYPE}" && "${ntype}" != "${RECEPTOR_TYPE}" ]]; then
+        fail "Local ${msg} — controller node_type '${ntype}' does not match inventory receptor_type '${RECEPTOR_TYPE}'"
+      elif [[ "${enabled}" != "True" ]]; then
         fail "Local ${msg} — node is DISABLED"
-      elif [[ "${cap}" == "0" || "${cap}" == "None" ]]; then
+      elif [[ "${expects_cap}" -eq 1 && ( "${cap}" == "0" || "${cap}" == "None" ) ]]; then
         fail "Local ${msg} — ZERO capacity (cannot run jobs)"
+      elif [[ "${expects_cap}" -eq 0 ]]; then
+        pass "Local ${msg} — ${ntype} node (zero capacity expected)"
       else
         pass "Local ${msg}"
       fi
     else
-      if [[ "${enabled}" != "True" || "${cap}" == "0" || "${cap}" == "None" ]]; then
-        warn "Peer ${msg} — disabled or no capacity"
+      if [[ "${enabled}" != "True" ]]; then
+        warn "Peer ${msg} — disabled"
+      elif [[ "${expects_cap}" -eq 1 && ( "${cap}" == "0" || "${cap}" == "None" ) ]]; then
+        warn "Peer ${msg} — no capacity"
       else
         detail "Peer ${msg}"
       fi
     fi
   done <<< "${parsed}"
   [[ "${found_local}" -eq 0 ]] && info "This node's hostname (${me}) was not found in the controller instance list"
-}
-
-# Execution-node mesh health WITHOUT receptorctl: an ESTABLISHED TCP session on
-# the receptor port is strong evidence the node is joined; logs catch dialing
-# failures.
-check_mesh_execution() {
-  local c; c="$(find_container 'receptor')"
-  [[ -z "${c}" ]] && return
-
-  # Scan recent receptor logs for mesh dialing/TLS failures.
-  local errs
-  errs="$(podman logs --tail "${LOG_LINES}" "${c}" 2>&1 \
-          | grep -ciE 'connection refused|backoff|failed to connect|tls handshake|no route to host' || true)"
-  if [[ "${errs}" -gt 0 ]]; then
-    warn "Receptor log shows ${errs} connection-problem line(s) — check mesh peering/TLS"
-  else
-    pass "No receptor connection-error signatures in recent logs"
-  fi
 }
 
 # ----------------------------- port listeners ------------------------------
@@ -984,6 +2486,48 @@ check_listen() {
   done
 }
 
+# Pre-install: required AAP ports must be free, not already bound.
+check_port_free() {
+  local sev="$1"; shift
+  local p
+  for p in "$@"; do
+    if port_listening "${p}"; then
+      if [[ "${sev}" == "fail" ]]; then
+        fail "Port ${p}/tcp already in use (must be free before install)"
+      else
+        warn "Port ${p}/tcp already in use (may conflict with install)"
+      fi
+    else
+      pass "Port ${p}/tcp is free"
+    fi
+  done
+}
+
+check_ports_preinstall() {
+  subsection "Required ports (must be free):"
+
+  case "${NODETYPE}" in
+    automationgateway)        check_port_free fail "${GATEWAY_EXTERNAL_HTTPS_PORT}" "${GATEWAY_NGINX_HTTPS_PORT}" ;;
+    automationcontroller)     check_port_free fail "${CONTROLLER_NGINX_HTTPS_PORT}" "${RECEPTOR_PORT}"
+                              check_port_free warn "${CONTROLLER_NGINX_HTTP_PORT}" ;;
+    automationhub)            check_port_free fail "${HUB_NGINX_HTTPS_PORT}"
+                              check_port_free warn "${HUB_NGINX_HTTP_PORT}" ;;
+    automationeda|automationedacontroller)
+                              check_port_free fail "${EDA_NGINX_HTTPS_PORT}"
+                              check_port_free warn "${EDA_NGINX_HTTP_PORT}" ;;
+    execution_nodes|hop_nodes)
+      check_port_free fail "${RECEPTOR_PORT}" ;;
+    database)
+      check_port_free fail "${DB_PORT}" ;;
+    redis)
+      check_port_free fail "${REDIS_PORT}"
+      [[ "${REDIS_MODE:-}" == "cluster" ]] && check_port_free fail 16379
+      ;;
+    aio)        check_port_free fail "${GATEWAY_EXTERNAL_HTTPS_PORT}" "${CONTROLLER_NGINX_HTTPS_PORT}" "${HUB_NGINX_HTTPS_PORT}" "${EDA_NGINX_HTTPS_PORT}" "${GATEWAY_NGINX_HTTPS_PORT}" "${RECEPTOR_PORT}"
+                check_port_free warn "${CONTROLLER_NGINX_HTTP_PORT}" "${HUB_NGINX_HTTP_PORT}" "${EDA_NGINX_HTTP_PORT}" ;;
+  esac
+}
+
 # Shared infra (Postgres/Redis): assert only when the container is local. Never
 # hard-FAIL — an external/managed DB, a pod-internal bind, or non-clustered
 # Redis are all legitimate and would otherwise produce false failures.
@@ -1001,46 +2545,99 @@ check_infra_port() {
   fi
 }
 
+check_ports_existing() {
+  subsection "Local listeners:"
+
+  # Component NGINX ports (inventory *_nginx_http_port / *_nginx_https_port),
+  # gateway external HTTPS (443), and Receptor mesh (27199/tcp by default).
+  case "${NODETYPE}" in
+    automationgateway)        check_listen fail "${GATEWAY_EXTERNAL_HTTPS_PORT}" "${GATEWAY_NGINX_HTTPS_PORT}" ;;
+    automationcontroller)     check_listen fail "${CONTROLLER_NGINX_HTTPS_PORT}" "${RECEPTOR_PORT}"
+                              check_listen warn "${CONTROLLER_NGINX_HTTP_PORT}" ;;
+    automationhub)            check_listen fail "${HUB_NGINX_HTTPS_PORT}"
+                              check_listen warn "${HUB_NGINX_HTTP_PORT}" ;;
+    automationeda|automationedacontroller)
+                              check_listen fail "${EDA_NGINX_HTTPS_PORT}"
+                              check_listen warn "${EDA_NGINX_HTTP_PORT}" ;;
+    execution_nodes|hop_nodes)
+      if port_listening "${RECEPTOR_PORT}"; then
+        pass "Listening on ${RECEPTOR_PORT}/tcp (Receptor mesh)"
+      else
+        fail "Not listening on ${RECEPTOR_PORT}/tcp (Receptor mesh required for nodetype '${NODETYPE}')"
+      fi
+      ;;
+    database)
+      if port_listening "${DB_PORT}"; then
+        pass "Listening on ${DB_PORT}/tcp (PostgreSQL)"
+      else
+        fail "Not listening on ${DB_PORT}/tcp (PostgreSQL required for nodetype 'database')"
+      fi
+      ;;
+    redis)
+      if port_listening "${REDIS_PORT}"; then
+        pass "Listening on ${REDIS_PORT}/tcp (Redis)"
+      else
+        fail "Not listening on ${REDIS_PORT}/tcp (Redis required for nodetype 'redis')"
+      fi
+      if [[ "${REDIS_MODE:-}" == "cluster" ]]; then
+        if port_listening 16379; then pass "Redis cluster bus listening on 16379/tcp"
+        else fail "REDIS_MODE=cluster but cluster bus 16379/tcp not listening"
+        fi
+      fi
+      ;;
+    aio)        check_listen fail "${GATEWAY_EXTERNAL_HTTPS_PORT}" "${CONTROLLER_NGINX_HTTPS_PORT}" "${HUB_NGINX_HTTPS_PORT}" "${EDA_NGINX_HTTPS_PORT}" "${GATEWAY_NGINX_HTTPS_PORT}" "${RECEPTOR_PORT}"
+                check_listen warn "${CONTROLLER_NGINX_HTTP_PORT}" "${HUB_NGINX_HTTP_PORT}" "${EDA_NGINX_HTTP_PORT}" ;;
+  esac
+
+  # PostgreSQL (5432) — dedicated database host must listen; app nodes check only
+  # when a local postgres container is present.
+  case "${NODETYPE}" in
+    database|redis)
+      ;;
+    automationgateway|automationcontroller|automationhub|automationeda|automationedacontroller|aio)
+      check_infra_port postgres "${DB_PORT}" "PostgreSQL" ;;
+  esac
+
+  # Redis — gateway and EDA are the documented Redis clients; external Redis is
+  # validated via TCP/PING rather than a local listener.
+  case "${NODETYPE}" in
+    automationgateway|automationeda|automationedacontroller|aio)
+      if [[ "${REDIS_EXTERNAL}" -eq 1 ]]; then
+        if [[ -n "${REDIS_HOST}" ]]; then
+          info "Redis (${REDIS_PORT}/tcp): external at ${REDIS_HOST} — host listener not required here"
+        else
+          info "Redis (${REDIS_PORT}/tcp): external/managed, no REDIS_HOST resolved"
+        fi
+      else
+        check_infra_port redis "${REDIS_PORT}" "Redis"
+        local rc; rc="$(find_container redis)"
+        if [[ -n "${rc}" ]]; then
+          if [[ "${REDIS_MODE:-}" == "cluster" ]]; then
+            if port_listening 16379; then pass "Redis cluster bus listening on 16379/tcp (clustered)"
+            else fail "REDIS_MODE=cluster but cluster bus 16379/tcp not listening"
+            fi
+          elif port_listening 16379; then
+            info "Redis cluster bus 16379/tcp not listening — single-node (non-clustered) Redis"
+          fi
+        fi
+      fi
+      ;;
+  esac
+}
+
 check_ports() {
-  section "Network listeners (Table 4)"
+  section "Network (Table 4)"
 
   if ! have ss; then
     warn "ss (iproute2) not available — cannot validate listening ports"
     return
   fi
 
-  # Component NGINX ports (configurable via the *_nginx_http/https_port vars)
-  # plus the gateway external HTTPS entry (443).
-  case "${NODETYPE}" in
-    automationgateway)        check_listen fail 443 8446 ;;
-    automationcontroller)     check_listen fail 8443;  check_listen warn 8080 ;;
-    automationhub)            check_listen fail 8444;  check_listen warn 8081 ;;
-    automationeda|automationedacontroller)
-                              check_listen fail 8445;  check_listen warn 8082 ;;
-    execution_nodes)          info "No listener ports validated for execution nodes." ;;
-    aio)        check_listen fail 443 8443 8444 8445 8446
-                check_listen warn 8080 8081 8082 ;;
-  esac
-
-  # PostgreSQL (5432) — controller/gateway/hub/eda all connect to the DB.
-  case "${NODETYPE}" in
-    automationgateway|automationcontroller|automationhub|automationeda|automationedacontroller|aio)
-      check_infra_port postgres 5432 "PostgreSQL" ;;
-  esac
-
-  # Redis (6379) — gateway and EDA are the documented Redis clients; cluster
-  # bus (16379) only on a clustered (multi-node HA) Redis.
-  case "${NODETYPE}" in
-    automationgateway|automationeda|automationedacontroller|aio)
-      check_infra_port redis 6379 "Redis"
-      local rc; rc="$(find_container redis)"
-      if [[ -n "${rc}" ]]; then
-        if port_listening 16379; then pass "Redis cluster bus listening on 16379/tcp (clustered)"
-        else info "Redis cluster bus 16379/tcp not listening — single-node (non-clustered) Redis"
-        fi
-      fi
-      ;;
-  esac
+  if [[ "${PREINSTALL}" -eq 1 ]]; then
+    check_ports_preinstall
+  else
+    check_ports_existing
+  fi
 }
 
 # ----------------------------- node: gateway -------------------------------
@@ -1061,16 +2658,16 @@ check_gateway() {
     warn "No Envoy/proxy container matched"
   fi
 
-  probe_api "Gateway API" "$(effective_api_host 443)/api/gateway/v1/"
-  probe_api "Platform login page" "$(effective_api_host 443)/"
+  probe_api "Gateway API" "$(effective_api_host "${GATEWAY_EXTERNAL_HTTPS_PORT}")/api/gateway/v1/"
+  probe_api "Platform login page" "$(effective_api_host "${GATEWAY_EXTERNAL_HTTPS_PORT}")/"
 
   # TLS cert behind the gateway entry point (we curl -k, so otherwise blind).
-  check_cert_expiry "$(api_host_only)" 443 "Gateway (443)"
+  check_cert_expiry "$(api_host_only)" "${GATEWAY_EXTERNAL_HTTPS_PORT}" "Gateway (${GATEWAY_EXTERNAL_HTTPS_PORT})"
 
   # Gateway must actually proxy to the backends — probe each through it.
-  probe_api "Gateway -> Controller route" "$(effective_api_host 443)/api/controller/v2/ping/"
-  probe_api "Gateway -> Hub route"        "$(effective_api_host 443)/api/galaxy/pulp/api/v3/status/"
-  probe_api "Gateway -> EDA route"        "$(effective_api_host 443)/api/eda/v1/"
+  probe_api "Gateway -> Controller route" "$(effective_api_host "${GATEWAY_EXTERNAL_HTTPS_PORT}")/api/controller/v2/ping/"
+  probe_api "Gateway -> Hub route"        "$(effective_api_host "${GATEWAY_EXTERNAL_HTTPS_PORT}")/api/galaxy/pulp/api/v3/status/"
+  probe_api "Gateway -> EDA route"        "$(effective_api_host "${GATEWAY_EXTERNAL_HTTPS_PORT}")/api/eda/v1/"
 
   # Fernet / secret-key mismatch surfaces as InvalidToken in gateway logs
   # during initialize_preferences(); call it out specifically.
@@ -1104,7 +2701,7 @@ check_controller() {
   fi
 
   # /ping/ is unauthenticated and reports HA instances + capacity.
-  local ctrl_api; ctrl_api="$(effective_api_host 8443)"
+  local ctrl_api; ctrl_api="$(effective_api_host "${CONTROLLER_NGINX_HTTPS_PORT}")"
   probe_api "Controller API ping" "${ctrl_api}/api/controller/v2/ping/"
   local ping_json
   ping_json="$(curl -sk -m 10 "${AUTH_ARGS[@]}" "${ctrl_api}/api/controller/v2/ping/" 2>/dev/null)"
@@ -1128,9 +2725,10 @@ check_controller() {
   probe_api "Controller metrics endpoint" "${ctrl_api}/api/controller/v2/metrics/"
 
   # TLS cert on the controller's own NGINX listener.
-  check_cert_expiry "$(node_fqdn)" 8443 "Controller (8443)"
+  check_cert_expiry "$(node_fqdn)" "${CONTROLLER_NGINX_HTTPS_PORT}" "Controller (${CONTROLLER_NGINX_HTTPS_PORT})"
 
-  # Instance + capacity health (also the control-plane's mesh view).
+  # Instance + mesh role/capacity health (also the control-plane's mesh view).
+  validate_mesh_node_role
   check_controller_instances
 
   # Migrations applied (broken silently after an upgrade if not).
@@ -1158,7 +2756,7 @@ check_hub() {
   fi
 
   # The Pulp status endpoint is unauthenticated and reports DB/redis/worker health.
-  local hub_api; hub_api="$(effective_api_host 8444)"
+  local hub_api; hub_api="$(effective_api_host "${HUB_NGINX_HTTPS_PORT}")"
   probe_api "Hub status API" "${hub_api}/api/galaxy/pulp/api/v3/status/"
   local status_json
   status_json="$(curl -sk -m 10 "${AUTH_ARGS[@]}" "${hub_api}/api/galaxy/pulp/api/v3/status/" 2>/dev/null)"
@@ -1185,7 +2783,7 @@ except Exception: print("")' 2>/dev/null)"
   local graphroot; graphroot="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
   detail "Confirm artifact storage volume has headroom (often a dedicated mount)."
 
-  check_cert_expiry "$(node_fqdn)" 8444 "Hub (8444)"
+  check_cert_expiry "$(node_fqdn)" "${HUB_NGINX_HTTPS_PORT}" "Hub (${HUB_NGINX_HTTPS_PORT})"
   check_migrations "${pulp_api:-${pulp_worker}}" "Hub" pulpcore-manager
   check_redis
   check_postgres   # hub DB is typically named 'pulp'
@@ -1195,6 +2793,7 @@ except Exception: print("")' 2>/dev/null)"
 check_execution() {
   section "Execution node role checks"
 
+  validate_mesh_node_role
   check_receptor
 
   # Execution environment images present.
@@ -1208,20 +2807,20 @@ check_execution() {
     warn "No execution environment images detected — jobs may pull on first run, or images aren't pre-seeded"
   fi
 
-  # An execution node should NOT be running web/db/gateway services.
-  local strays
-  strays="$(find_containers 'gateway|controller-web|controller-task|pulp|hub' || true)"
-  if [[ -n "${strays}" ]]; then
-    warn "Found service containers that don't belong on a pure execution node:"
-    echo "${strays}" | while read -r s; do [[ -n "${s}" ]] && printf '           - %s\n' "${s}"; done
-  else
-    pass "No misplaced control-plane containers on this execution node"
-  fi
+  check_mesh_placement "execution"
 
-  # Mesh health: scan receptor logs for dialing/TLS failures.
-  check_mesh_execution
+  info "Execution nodes join the receptor mesh on ${RECEPTOR_PORT}/tcp — confirm this node appears enabled with capacity>0 in the controller instance list (pass --token for API validation from a controller)."
+}
 
-  info "Execution nodes reach the control plane over the receptor mesh — confirm this node also appears (enabled, capacity>0) in the controller's instance list."
+# ----------------------------- node: hop -----------------------------------
+check_hop() {
+  section "Hop node role checks"
+
+  validate_mesh_node_role
+  check_receptor
+  check_mesh_placement "hop"
+
+  info "Hop nodes relay mesh traffic between control and execution planes — confirm routes exist via receptorctl and that downstream execution nodes are reachable on ${RECEPTOR_PORT}/tcp."
 }
 
 # ------------------------------ node: eda ----------------------------------
@@ -1238,10 +2837,10 @@ check_eda() {
     [[ -n "${anye}" ]] && info "Found EDA-ish container: ${anye}" || fail "No EDA containers found"
   fi
 
-  local eda_api; eda_api="$(effective_api_host 8445)"
+  local eda_api; eda_api="$(effective_api_host "${EDA_NGINX_HTTPS_PORT}")"
   probe_api "EDA API" "${eda_api}/api/eda/v1/"
 
-  check_cert_expiry "$(node_fqdn)" 8445 "EDA (8445)"
+  check_cert_expiry "$(node_fqdn)" "${EDA_NGINX_HTTPS_PORT}" "EDA (${EDA_NGINX_HTTPS_PORT})"
   check_migrations "${api:-${worker}}" "EDA" aap-eda-manage eda-manage
   check_redis
   check_postgres
@@ -1255,51 +2854,85 @@ summary() {
     "${C_YEL}" "${WARN_COUNT}" "${C_RST}" \
     "${C_RED}" "${FAIL_COUNT}" "${C_RST}"
   if [[ "${FAIL_COUNT}" -gt 0 ]]; then
-    printf '\n%sNode type %s: health check found failures.%s\n' "${C_RED}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    if [[ "${PREINSTALL}" -eq 1 ]]; then
+      printf '\n%sNode type %s: pre-install checks found failures.%s\n' "${C_RED}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    else
+      printf '\n%sNode type %s: health check found failures.%s\n' "${C_RED}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    fi
   elif [[ "${WARN_COUNT}" -gt 0 ]]; then
-    printf '\n%sNode type %s: healthy with warnings.%s\n' "${C_YEL}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    if [[ "${PREINSTALL}" -eq 1 ]]; then
+      printf '\n%sNode type %s: ready to install with warnings.%s\n' "${C_YEL}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    else
+      printf '\n%sNode type %s: healthy with warnings.%s\n' "${C_YEL}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    fi
   else
-    printf '\n%sNode type %s: all checks passed.%s\n' "${C_GRN}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    if [[ "${PREINSTALL}" -eq 1 ]]; then
+      printf '\n%sNode type %s: all pre-install checks passed.%s\n' "${C_GRN}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    else
+      printf '\n%sNode type %s: all checks passed.%s\n' "${C_GRN}${C_BOLD}" "${NODETYPE}" "${C_RST}"
+    fi
   fi
 }
 
 # ------------------------------- main --------------------------------------
 if [[ "${NO_HEADER}" -eq 0 ]]; then
-  printf '%sAAP 2.6 Containerized Health Check%s\n' "${C_BOLD}" "${C_RST}"
+  if [[ "${PREINSTALL}" -eq 1 ]]; then
+    printf '%sAAP 2.6 Containerized Pre-install Checks%s\n' "${C_BOLD}" "${C_RST}"
+  else
+    printf '%sAAP 2.6 Containerized Health Check%s\n' "${C_BOLD}" "${C_RST}"
+  fi
   printf 'Node type: %s   Host: %s   %s\n' "${NODETYPE}" "$(hostname -f 2>/dev/null || hostname)" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
 fi
+
+if [[ "${PREINSTALL}" -eq 0 ]]; then
+  # Resolve whether the database is external: explicit flag, OR no local
+  # PostgreSQL container present (auto-detect). Affects secret + DB validation.
+  if [[ "${NODETYPE}" == "database" ]]; then
+    DB_EXTERNAL=0
+  elif [[ "${EXTERNAL_DB}" -eq 1 || -z "$(find_container 'postgres')" ]]; then
+    DB_EXTERNAL=1
+  else
+    DB_EXTERNAL=0
+  fi
+
+  # Resolve whether Redis is external: explicit flag, OR no local Redis container.
+  # Dedicated redis hosts and standalone Redis on the gateway host use local Redis.
+  if [[ "${NODETYPE}" == "redis" ]]; then
+    REDIS_EXTERNAL=0
+  elif redis_host_is_local && [[ -n "$(find_container 'redis')" ]]; then
+    REDIS_EXTERNAL=0
+  elif [[ "${EXTERNAL_REDIS}" -eq 1 || -z "$(find_container 'redis')" ]]; then
+    REDIS_EXTERNAL=1
+  else
+    REDIS_EXTERNAL=0
+  fi
+fi
+
+# Local listener / port availability checks follow outbound connectivity in the
+# combined Network section when run from the playbook.
+check_ports
 
 check_prerequisites
 preflight
 
-# Resolve whether the database is external: explicit flag, OR no local
-# PostgreSQL container present (auto-detect). Affects secret + DB validation.
-if [[ "${EXTERNAL_DB}" -eq 1 || -z "$(find_container 'postgres')" ]]; then
-  DB_EXTERNAL=1
-else
-  DB_EXTERNAL=0
-fi
-
-# Resolve whether Redis is external: explicit flag, OR no local Redis container.
-if [[ "${EXTERNAL_REDIS}" -eq 1 || -z "$(find_container 'redis')" ]]; then
-  REDIS_EXTERNAL=1
-else
-  REDIS_EXTERNAL=0
-fi
-
 common_checks
-check_ports
 
-case "${NODETYPE}" in
-  automationgateway)        check_gateway ;;
-  automationcontroller)     check_controller ;;
-  automationhub)            check_hub ;;
-  automationeda|automationedacontroller) check_eda ;;
-  execution_nodes)          check_execution ;;
-  aio)        check_gateway; check_controller; check_eda; check_hub; check_execution ;;
-esac
+if [[ "${PREINSTALL}" -eq 0 ]]; then
+  case "${NODETYPE}" in
+    automationgateway)        check_gateway ;;
+    automationcontroller)     check_controller ;;
+    automationhub)            check_hub ;;
+    automationeda|automationedacontroller) check_eda ;;
+    execution_nodes)          check_execution ;;
+    hop_nodes)                check_hop ;;
+    database)                 check_database ;;
+    redis)                    check_redis_node ;;
+    aio)        check_gateway; check_controller; check_eda; check_hub; check_execution ;;
+  esac
+fi
 
 if [[ "${NO_SUMMARY}" -eq 0 ]]; then
   summary
 fi
+emit_host_profile_json
 [[ "${FAIL_COUNT}" -gt 0 ]] && exit 1 || exit 0

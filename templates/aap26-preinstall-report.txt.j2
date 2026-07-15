@@ -1,0 +1,55 @@
+AAP 2.6 Containerised Pre-install Checks - Full Report
+================================================================================
+SUMMARY
+
+{% for host in aap_healthcheck_hosts -%}
+{% set report = hostvars[host].aap_healthcheck_report | default(none) -%}
+{{ '%-40s  nodetype=%-24s  %s' | format(
+  host,
+  report.nodetype if report else 'n/a',
+  'FAIL' if (report and (report.failed | bool)) else ('PASS' if report else 'SKIPPED')
+) }}
+{% endfor -%}
+
+TOTAL   PASS: {{ aap_healthcheck_reports | map(attribute='pass') | map('int') | sum }}   WARN: {{ aap_healthcheck_reports | map(attribute='warn') | map('int') | sum }}   FAIL: {{ aap_healthcheck_reports | map(attribute='fail') | map('int') | sum }}
+
+CLUSTER CONSISTENCY
+
+{% if aap_healthcheck_cluster_profiles | default([]) | length == 0 -%}
+No host profile data available for cluster consistency check.
+{% else -%}
+{% for field in aap_healthcheck_profile_fields -%}
+{% set ns = namespace(values=[]) -%}
+{% for profile in aap_healthcheck_cluster_profiles -%}
+{% set ns.values = ns.values + [(profile[field.key] | default('unknown') | string)] -%}
+{% endfor -%}
+{% set values = ns.values | unique | list -%}
+{% if values | length == 1 -%}
+{{ '%-10s' | format(field.label ~ ':') }} CONSISTENT — {{ field.cluster_fmt | format(values[0]) }}
+{% else -%}
+{{ '%-10s' | format(field.label ~ ':') }} MISMATCH
+{% for profile in aap_healthcheck_cluster_profiles -%}
+         {{ '%-40s  %s' | format(profile.host, field.node_fmt | format(profile[field.key] | default('unknown'))) }}
+{% endfor -%}
+{% endif -%}
+{% endfor -%}
+{% endif -%}
+
+{% for host in aap_healthcheck_hosts -%}
+{% set report = hostvars[host].aap_healthcheck_report | default(none) -%}
+{% if report -%}
+================================================================================
+Host: {{ host }}
+Node type: {{ report.nodetype }}
+Status: {{ 'FAIL' if report.failed | bool else 'PASS' }}
+================================================================================
+{{ report.stdout }}
+
+{% else -%}
+================================================================================
+Host: {{ host }}
+Status: SKIPPED (not present in play or no recognised AAP role)
+================================================================================
+
+{% endif -%}
+{% endfor -%}

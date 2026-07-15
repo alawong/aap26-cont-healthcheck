@@ -1,0 +1,9 @@
+#jinja2: lstrip_blocks: True, trim_blocks: True
+{%- set args = [] -%}
+{%- if aap_healthcheck_pg_host | default('') | trim | length > 0 -%}
+{%- set args = args + ['--db-host', aap_healthcheck_pg_host ~ ':' ~ aap_healthcheck_pg_port] -%}
+{%- endif -%}
+{%- if aap_healthcheck_redis_host | default('') | trim | length > 0 -%}
+{%- set args = args + ['--redis-host', aap_healthcheck_redis_host ~ ':' ~ aap_healthcheck_redis_port] -%}
+{%- endif -%}
+args: {{ args | to_json }}
