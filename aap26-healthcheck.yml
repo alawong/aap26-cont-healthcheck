@@ -9,62 +9,118 @@
 # AAP installer). If you SSH as root, set ansible_become: true in
 # inventory or extra-vars.
 #
-# Optional inventory / extra-vars:
+# Optional inventory / extra-vars (defaults in vars/main.yml):
+#   env                   - name of the deployment environment; reports are
+#                                   written under reports/healthcheck/<environment>/<timestamp>/
 #   aap_healthcheck_extra_args    - extra CLI args, e.g. ['--verbose', '--token-file', '/home/aap/.aap/token']
 #   aap_healthcheck_script_src    - local path to the script (default: repo root script)
+#
+# Installer inventory variables matching (gateway|controller|hub|eda)_pg_*,
+# postgresql_admin_*, pg_port, receptor_* (including receptor_type), redis_*,
+# and registry_url are exported to the healthcheck script automatically.
+# Inter-node TCP connectivity and local listener checks per AAP 2.6 Table 4 are
+# reported together under == Network (Table 4) == (outbound from the playbook,
+# local listeners from the script) before other healthcheck sections.
 
 - name: Run AAP 2.6 containerized healthcheck on deployment nodes
-  hosts: all, !database, !redis
+  hosts: all
   gather_facts: true
 
+  vars_files:
+    - vars/main.yml
+
   vars:
-    aap_aio_deployment: false
-    aap_healthcheck_script_src: "scripts/aap26-healthcheck.sh"
-    aap_healthcheck_extra_args: []
-    aap_healthcheck_node_type: "{{ group_names | difference(['all']) | first }}"
-    aap_api_token: !vault |
-          $ANSIBLE_VAULT;1.1;AES256
-          61643430663762663564316438666364356464643262643135333336363230353435653566393363
-          3864383934366232343134343163613561376437633535380a336166363539376163366536616435
-          66353730633137663738346632313665653663383233623062663865343238623031613034633438
-          6136303536666534360a353633306363393133623163333131346337333134396234313666623733
-          31353466633962656336353037313139353532326235643965653365613966636164
-    aap_db_host: "{{ groups['database'] | first }}"
+    aap_healthcheck_node_type: "{{ lookup('template', 'aap26-healthcheck-node-type.txt.j2') | trim }}"
 
   tasks:
+    - name: Build healthcheck script environment from installer inventory variables
+      ansible.builtin.set_fact:
+        aap_healthcheck_script_environment:
+          AAP_TOKEN: "{{ aap_api_token }}"
+          AAP_GATEWAY_PRIMARY_HOST: "{{ groups['automationgateway'] | default([]) | first | default('') }}"
+          REDIS_MODE: "{{ redis_mode | default('') }}"
+
+    - name: Add matching installer inventory variables to healthcheck script environment
+      ansible.builtin.set_fact:
+        aap_healthcheck_script_environment: >-
+          {{ aap_healthcheck_script_environment
+             | combine({item: lookup('vars', item)}) }}
+      loop: "{{ query('varnames', aap_healthcheck_inventory_var_pattern) | unique | list }}"
+      when: item in vars
+
+    - name: Resolve PostgreSQL endpoint from inventory for this host
+      ansible.builtin.set_fact:
+        aap_healthcheck_pg_host: "{{ gateway_pg_host | default(groups['database']) | first }}"
+        aap_healthcheck_pg_port: "{{ postgresql_port | default(5432) }}"
+
+    - name: Resolve Redis endpoint from inventory for this host
+      ansible.builtin.set_fact:
+        aap_healthcheck_redis_host: "{{ groups['redis'] | default([]) | first | default(groups['automationgateway'] | default([]) | first) }}"
+        aap_healthcheck_redis_port: "{{ redis_port | default(6379) }}"
+
+    - name: Build inter-node connectivity targets for this host
+      ansible.builtin.set_fact:
+        aap_healthcheck_connectivity_targets: "{{ (lookup('template', 'aap26-healthcheck-connectivity-targets.yaml.j2') | from_yaml).targets }}"
+
+    - name: Build healthcheck script connectivity arguments from inventory
+      ansible.builtin.set_fact:
+        aap_healthcheck_script_connectivity_args: "{{ (lookup('template', 'aap26-healthcheck-script-connectivity-args.yaml.j2') | from_yaml).args }}"
+
+    - name: Test inter-node connectivity targets from this host
+      ansible.builtin.wait_for:
+        host: "{{ item.host }}"
+        port: "{{ item.port }}"
+        timeout: "{{ aap_healthcheck_connectivity_timeout }}"
+      loop: "{{ aap_healthcheck_connectivity_targets | default([]) }}"
+      register: aap_healthcheck_connectivity_test
+      failed_when: false
+
+    - name: Record inter-node connectivity results
+      ansible.builtin.set_fact:
+        aap_healthcheck_connectivity_results: >-
+          {{ aap_healthcheck_connectivity_results
+             + [{'label': item.item.label,
+                 'target': item.item.host ~ ':' ~ item.item.port,
+                 'status': ('pass' if not item.failed else ('warn' if item.item.severity == 'warn' else 'fail')),
+                 'severity': item.item.severity}] }}
+      loop: "{{ aap_healthcheck_connectivity_test.results | default([]) }}"
+      when: not item.skipped | default(false)
+
+    - name: Compile inter-node connectivity summary for this host
+      ansible.builtin.set_fact:
+        aap_healthcheck_connectivity_summary: "{{ lookup('template', 'aap26-healthcheck-connectivity-summary.yaml.j2') | from_yaml }}"
+
     - name: Run healthcheck script for enterprise deployment
       ansible.builtin.script:
         cmd: >-
           {{ aap_healthcheck_script_src }}
           --nodetype {{ aap_healthcheck_node_type }}
-          --db-host {{ aap_db_host }}
           --no-color
           --no-header
           --no-summary
+          {{ aap_healthcheck_script_connectivity_args | default([]) | join(' ') }}
           {{ aap_healthcheck_extra_args | join(' ') }}
       when: not aap_aio_deployment
       register: aap_healthcheck_result_enterprise
       changed_when: false
       ignore_errors: true
-      environment:
-        AAP_TOKEN: "{{ aap_api_token }}"
+      environment: "{{ aap_healthcheck_script_environment }}"
 
     - name: Run healthcheck script for aio deployment
       ansible.builtin.script:
         cmd: >-
           {{ aap_healthcheck_script_src }}
           --nodetype aio
-          --db-host {{ aap_db_host }}
           --no-color
           --no-header
           --no-summary
+          {{ aap_healthcheck_script_connectivity_args | default([]) | join(' ') }}
           {{ aap_healthcheck_extra_args | join(' ') }}
       when: aap_aio_deployment
       register: aap_healthcheck_result_aio
       changed_when: false
       ignore_errors: true
-      environment:
-        AAP_TOKEN: "{{ aap_api_token }}"
+      environment: "{{ aap_healthcheck_script_environment }}"
 
     - name: Select healthcheck script result for this host
       ansible.builtin.set_fact:
@@ -72,49 +128,40 @@
 
     - name: Record healthcheck outcome for reporting play
       when: not (aap_healthcheck_result.skipped | default(false))
-      vars:
-        aap_healthcheck_stdout: "{{ aap_healthcheck_result.stdout | default(aap_healthcheck_result.stdout_lines) }}"
       ansible.builtin.set_fact:
-        aap_healthcheck_report:
-          hostname: "{{ inventory_hostname }}"
-          nodetype: "{{ 'aio' if aap_aio_deployment else aap_healthcheck_node_type }}"
-          stdout: "{{ aap_healthcheck_stdout }}"
-          failed: "{{ aap_healthcheck_result.rc != 0 }}"
-          pass: "{{ aap_healthcheck_stdout | regex_findall('\\[ PASS \\]') | length }}"
-          warn: "{{ aap_healthcheck_stdout | regex_findall('\\[ WARN \\]') | length }}"
-          fail: "{{ aap_healthcheck_stdout | regex_findall('\\[ FAIL \\]') | length }}"
+        aap_healthcheck_report: "{{ lookup('template', 'aap26-healthcheck-report.yaml.j2') | from_yaml }}"
 
 - name: Create healthcheck reports
   hosts: localhost
+  connection: local
   gather_facts: false
 
+  vars_files:
+    - vars/main.yml
+
   vars:
-    aap_healthcheck_host_pattern: >-
-      automationgateway:automationcontroller:automationhub:automationeda:execution_nodes
     aap_healthcheck_hosts: "{{ query('inventory_hostnames', aap_healthcheck_host_pattern) | sort }}"
 
   tasks:
-    - name: Ensure reports directory exists
+    - name: Set report timestamp for this playbook run
+      ansible.builtin.set_fact:
+        # Hyphens in the time portion avoid macOS treating ":" as a path separator in directory names.
+        aap_healthcheck_report_timestamp: "{{ now(utc=true, fmt='%Y-%m-%d-%H-%M-%S') }}"
+        aap_healthcheck_report_timestamp_display: "{{ now(utc=true, fmt='%Y-%m-%d %H:%M:%S') }}"
+
+    - name: Set report output directory for this playbook run
+      ansible.builtin.set_fact:
+        aap_healthcheck_report_dir: "{{ playbook_dir }}/reports/healthcheck/{{ env }}/{{ aap_healthcheck_report_timestamp }}"
+
+    - name: Ensure report output directory exists
       ansible.builtin.file:
-        path: "{{ playbook_dir }}/reports"
+        path: "{{ aap_healthcheck_report_dir }}"
         state: directory
         mode: 0755
 
-    - name: Set report timestamp so it is consistent across all report files
-      ansible.builtin.set_fact:
-        aap_healthcheck_report_timestamp: "{{ now(utc=true, fmt='%Y-%m-%d %H:%M:%S') }}"
-
     - name: Identify failed healthcheck hosts
       ansible.builtin.set_fact:
-        aap_healthcheck_failed_hosts: >-
-          {%- set failed = [] -%}
-          {%- for h in aap_healthcheck_hosts -%}
-          {%- set report = hostvars[h].aap_healthcheck_report | default(none) -%}
-          {%- if report and (report.failed | bool) -%}
-          {%- set failed = failed + [h] -%}
-          {%- endif -%}
-          {%- endfor -%}
-          {{ failed }}
+        aap_healthcheck_failed_hosts: "{{ (lookup('template', 'aap26-healthcheck-failed-hosts.yaml.j2') | from_yaml).failed_hosts }}"
 
     - name: Collect healthcheck reports from all hosts
       ansible.builtin.set_fact:
@@ -125,10 +172,18 @@
              | select('defined')
              | list }}
 
+    - name: Collect cluster host profiles for consistency check
+      ansible.builtin.set_fact:
+        aap_healthcheck_cluster_profiles: >-
+          {{ aap_healthcheck_reports
+             | json_query('[].profile')
+             | select('defined')
+             | list }}
+
     - name: Create healthcheck reports for each AAP node
       ansible.builtin.template:
         src: aap26-healthcheck-node-report.txt.j2
-        dest: "{{ playbook_dir }}/reports/{{ aap_host }}-aap26-healthcheck-report-{{ aap_healthcheck_report_timestamp }}.txt"
+        dest: "{{ aap_healthcheck_report_dir }}/{{ aap_host }}-aap26-healthcheck-report.txt"
         mode: 0644
       loop: "{{ aap_healthcheck_hosts }}"
       when: hostvars[aap_host].aap_healthcheck_report is defined
@@ -140,7 +195,7 @@
     - name: Create full AAP healthcheck report
       ansible.builtin.template:
         src: aap26-healthcheck-report.txt.j2
-        dest: "{{ playbook_dir }}/reports/aap26-healthcheck-report-{{ aap_healthcheck_report_timestamp }}.txt"
+        dest: "{{ aap_healthcheck_report_dir }}/aap26-healthcheck-report.txt"
         mode: 0644
       register: aap_healthcheck_report_file
 
