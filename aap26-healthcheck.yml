@@ -16,21 +16,58 @@
 #   aap_healthcheck_script_src    - local path to the script (default: repo root script)
 #
 # Installer inventory variables matching (gateway|controller|hub|eda)_pg_*,
-# postgresql_admin_*, pg_port, receptor_* (including receptor_type), redis_*,
+# pg_host, pg_port, postgresql_admin_*, receptor_* (including receptor_type), redis_*,
 # and registry_url are exported to the healthcheck script automatically.
-# Inter-node TCP connectivity and local listener checks per AAP 2.6 Table 4 are
-# reported together under == Network (Table 4) == (outbound from the playbook,
-# local listeners from the script) before other healthcheck sections.
+# When [database] is empty, pg_host / *_pg_host values are registered with
+# add_host and checked over SSH with --nodetype database.
 
-- name: Run AAP 2.6 containerized healthcheck on deployment nodes
-  hosts: all
-  gather_facts: true
+- name: Register PostgreSQL hosts from inventory variables
+  hosts: localhost
+  connection: local
+  gather_facts: false
 
   vars_files:
     - vars/main.yml
 
-  vars:
-    aap_healthcheck_node_type: "{{ lookup('template', 'aap26-healthcheck-node-type.txt.j2') | trim }}"
+  tasks:
+    - name: Build unique PostgreSQL hostnames from inventory variables
+      ansible.builtin.set_fact:
+        aap_healthcheck_inventory_pg_hosts: >-
+          {{ [
+               pg_host | default('', true),
+               gateway_pg_host | default('', true),
+               controller_pg_host | default('', true),
+               hub_pg_host | default('', true),
+               eda_pg_host | default('', true)
+             ] | map('string') | map('trim') | reject('equalto', '') | unique | list }}
+      when: (groups['database'] | default([]) | length) == 0
+
+    - name: Add PostgreSQL hosts to inventory for database healthcheck over SSH
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        ansible_host: "{{ item }}"
+        groups: aap_database_hosts
+        ansible_user: "{{ aap_healthcheck_database_ssh_user | default(omit, true) }}"
+        ansible_ssh_private_key_file: "{{ aap_healthcheck_database_ssh_private_key_file | default(omit, true) }}"
+        ansible_ssh_common_args: "{{ aap_healthcheck_database_ssh_common_args | default(omit, true) }}"
+      loop: "{{ aap_healthcheck_inventory_pg_hosts | default([]) }}"
+      when:
+        - (groups['database'] | default([]) | length) == 0
+        - aap_healthcheck_inventory_pg_hosts | default([]) | length > 0
+
+    - name: Remember dynamically registered PostgreSQL hosts for reporting
+      ansible.builtin.set_fact:
+        aap_healthcheck_registered_database_hosts: "{{ groups.get('aap_database_hosts', []) | sort | list }}"
+      when:
+        - (groups['database'] | default([]) | length) == 0
+        - groups.get('aap_database_hosts', []) | length > 0
+
+- name: Run AAP 2.6 containerized healthcheck on deployment nodes
+  hosts: "{{ aap_healthcheck_host_pattern }}"
+  gather_facts: true
+
+  vars_files:
+    - vars/main.yml
 
   tasks:
     - name: Build healthcheck script environment from installer inventory variables
@@ -47,11 +84,6 @@
              | combine({item: lookup('vars', item)}) }}
       loop: "{{ query('varnames', aap_healthcheck_inventory_var_pattern) | unique | list }}"
       when: item in vars
-
-    - name: Resolve PostgreSQL endpoint from inventory for this host
-      ansible.builtin.set_fact:
-        aap_healthcheck_pg_host: "{{ gateway_pg_host | default(groups['database']) | first }}"
-        aap_healthcheck_pg_port: "{{ postgresql_port | default(5432) }}"
 
     - name: Resolve Redis endpoint from inventory for this host
       ansible.builtin.set_fact:
@@ -131,6 +163,60 @@
       ansible.builtin.set_fact:
         aap_healthcheck_report: "{{ lookup('template', 'aap26-healthcheck-report.yaml.j2') | from_yaml }}"
 
+- name: Run PostgreSQL server healthcheck on inventory-defined database hosts
+  hosts: aap_database_hosts
+  gather_facts: true
+
+  vars_files:
+    - vars/main.yml
+
+  vars:
+    aap_healthcheck_node_type: database
+
+  tasks:
+    - name: Build database host healthcheck script environment
+      ansible.builtin.set_fact:
+        aap_healthcheck_script_environment:
+          AAP_GATEWAY_PRIMARY_HOST: "{{ groups['automationgateway'] | default([]) | first | default('') }}"
+          REDIS_MODE: "{{ redis_mode | default('') }}"
+
+    - name: Add matching installer inventory variables to database host script environment
+      ansible.builtin.set_fact:
+        aap_healthcheck_script_environment: >-
+          {{ aap_healthcheck_script_environment
+             | combine({item: lookup('vars', item)}) }}
+      loop: "{{ query('varnames', aap_healthcheck_inventory_var_pattern) | unique | list }}"
+      when: item in vars
+
+    - name: Run database healthcheck script on PostgreSQL host
+      ansible.builtin.script:
+        cmd: >-
+          {{ aap_healthcheck_script_src }}
+          --nodetype database
+          --no-color
+          --no-header
+          --no-summary
+          {{ aap_healthcheck_extra_args | join(' ') }}
+      register: aap_healthcheck_result
+      changed_when: false
+      ignore_errors: true
+      environment: "{{ aap_healthcheck_script_environment }}"
+
+    - name: Set database nodetype for report rendering
+      ansible.builtin.set_fact:
+        aap_healthcheck_node_type: database
+
+    - name: Record database host healthcheck outcome for reporting play
+      ansible.builtin.set_fact:
+        aap_healthcheck_connectivity_results: []
+        aap_healthcheck_connectivity_summary:
+          stdout: ''
+          pass: 0
+          warn: 0
+          fail: 0
+          failed: false
+        aap_healthcheck_report: "{{ lookup('template', 'aap26-healthcheck-report.yaml.j2') | from_yaml }}"
+
 - name: Create healthcheck reports
   hosts: localhost
   connection: local
@@ -141,11 +227,14 @@
 
   vars:
     aap_healthcheck_hosts: "{{ query('inventory_hostnames', aap_healthcheck_host_pattern) | sort }}"
+    aap_healthcheck_database_hosts: >-
+      {{ hostvars['localhost'].aap_healthcheck_registered_database_hosts
+         | default(groups.get('aap_database_hosts', []), true)
+         | sort }}
 
   tasks:
     - name: Set report timestamp for this playbook run
       ansible.builtin.set_fact:
-        # Hyphens in the time portion avoid macOS treating ":" as a path separator in directory names.
         aap_healthcheck_report_timestamp: "{{ now(utc=true, fmt='%Y-%m-%d-%H-%M-%S') }}"
         aap_healthcheck_report_timestamp_display: "{{ now(utc=true, fmt='%Y-%m-%d %H:%M:%S') }}"
 
@@ -166,7 +255,7 @@
     - name: Collect healthcheck reports from all hosts
       ansible.builtin.set_fact:
         aap_healthcheck_reports: >-
-          {{ aap_healthcheck_hosts
+          {{ (aap_healthcheck_hosts + aap_healthcheck_database_hosts)
              | map('extract', hostvars)
              | map(attribute='aap_healthcheck_report', default=none)
              | select('defined')
@@ -176,21 +265,29 @@
       ansible.builtin.set_fact:
         aap_healthcheck_cluster_profiles: >-
           {{ aap_healthcheck_reports
-             | json_query('[].profile')
+             | map(attribute='profile')
              | select('defined')
              | list }}
 
     - name: Create healthcheck reports for each AAP node
       ansible.builtin.template:
         src: aap26-healthcheck-node-report.txt.j2
-        dest: "{{ aap_healthcheck_report_dir }}/{{ aap_host }}-aap26-healthcheck-report.txt"
+        dest: "{{ aap_healthcheck_report_dir }}/{{ aap_healthcheck_report_file_basename }}-aap26-healthcheck-report.txt"
         mode: 0644
-      loop: "{{ aap_healthcheck_hosts }}"
+      loop: "{{ aap_healthcheck_hosts + aap_healthcheck_database_hosts }}"
       when: hostvars[aap_host].aap_healthcheck_report is defined
       loop_control:
         loop_var: aap_host
       vars:
         aap_healthcheck_node_report: "{{ hostvars[aap_host].aap_healthcheck_report }}"
+        aap_healthcheck_report_file_basename: >-
+          {{
+            ('database-' ~ (hostvars[aap_host].ansible_host | default(aap_host)
+              | regex_replace('[^A-Za-z0-9._-]+', '-')))
+            if aap_host in aap_healthcheck_database_hosts
+               or (hostvars[aap_host].aap_healthcheck_report.nodetype | default('')) == 'database'
+            else aap_host
+          }}
 
     - name: Create full AAP healthcheck report
       ansible.builtin.template:
@@ -205,4 +302,7 @@
           Healthcheck failed on {{ aap_healthcheck_failed_hosts | join(', ') }}.
           Review the report at {{ aap_healthcheck_report_file.dest }}.
       when: aap_healthcheck_failed_hosts | length > 0
+<<<<<<< HEAD
 ...
+=======
+>>>>>>> 2e3e7eb (Updated playbooks to allow checks on non AAP managed DBs, softened checks on FQDN and pg ports)

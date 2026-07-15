@@ -737,6 +737,15 @@ scan_selinux_denials() {
   fi
 }
 
+# True when NAME is a non-localhost FQDN (contains a dot, not an IP literal).
+hostname_is_fqdn() {
+  local name="$1"
+  [[ -n "${name}" ]] || return 1
+  [[ "${name}" =~ ^[0-9.]+$ || "${name}" == *:* ]] && return 1
+  [[ "${name}" == localhost* ]] && return 1
+  [[ "${name}" == *.* ]]
+}
+
 # ----------------------------- hostname / FQDN -----------------------------
 # Every AAP node (controller, gateway, hub, eda, execution) must have a fully
 # qualified domain name as its hostname, resolvable across the cluster. The
@@ -744,35 +753,43 @@ scan_selinux_denials() {
 check_hostname() {
   section "Hostname (FQDN)"
 
-  local static fqdn hn
+  local static fqdn hn is_fqdn=0
   static="$(hostnamectl --static 2>/dev/null)"
   [[ -z "${static}" ]] && static="$(hostname 2>/dev/null)"
   fqdn="$(hostname -f 2>/dev/null)"
-  hn="${static}"
+
+  # Cloud images often keep a short static name while hostname -f resolves the
+  # internal FQDN — prefer the resolvable FQDN for pass/fail.
+  if hostname_is_fqdn "${static}"; then
+    hn="${static}"
+  elif hostname_is_fqdn "${fqdn}"; then
+    hn="${fqdn}"
+    [[ -n "${static}" && "${static}" != "${fqdn}" ]] \
+      && detail "static='${static}' is not an FQDN — using hostname -f='${fqdn}'"
+  else
+    hn="${static:-${fqdn}}"
+  fi
 
   if [[ -z "${hn}" ]]; then
     fail "Could not determine the system hostname"
     return
   fi
 
-  local is_fqdn=0
   if [[ "${hn}" =~ ^[0-9.]+$ || "${hn}" == *:* ]]; then
     fail "Hostname '${hn}' is an IP address — AAP requires an FQDN"
-  elif [[ "${hn}" != *.* || "${hn}" == localhost* ]]; then
+  elif ! hostname_is_fqdn "${hn}"; then
     fail "Hostname '${hn}' is not fully qualified — AAP requires an FQDN (e.g. host.example.com)"
   else
     pass "System hostname is an FQDN: ${hn}"
     is_fqdn=1
   fi
 
-  # 'hostname -f' should independently resolve to an FQDN — catches /etc/hosts
-  # or DNS gaps even when the static name looks correct.
-  if [[ -z "${fqdn}" ]]; then
+  if [[ -n "${fqdn}" && -n "${static}" && "${static}" != "${fqdn}" && "${hn}" == "${static}" ]]; then
+    detail "hostname -f='${fqdn}'"
+  elif [[ -z "${fqdn}" ]]; then
     warn "'hostname -f' returned nothing — FQDN cannot be resolved (check /etc/hosts and DNS)"
-  elif [[ "${fqdn}" != *.* || "${fqdn}" == localhost* ]]; then
+  elif ! hostname_is_fqdn "${fqdn}"; then
     warn "'hostname -f' is not an FQDN ('${fqdn}') — check /etc/hosts and DNS"
-  else
-    [[ "${fqdn}" != "${hn}" ]] && detail "static='${hn}', hostname -f='${fqdn}'"
   fi
 
   # Forward resolution (best-effort), only meaningful once it's a valid FQDN.
@@ -1364,14 +1381,14 @@ pg_skip_provisioned_db_checks() {
 
 pg_should_check_all_databases() {
   case "${NODETYPE}" in
-    automationgateway|aio) return 0 ;;
+    automationgateway|aio|database) return 0 ;;
     *) return 1 ;;
   esac
 }
 
 pg_maybe_check_version() {
   case "${NODETYPE}" in
-    automationgateway|aio) pg_check_version ;;
+    automationgateway|aio|database) pg_check_version ;;
   esac
 }
 
@@ -1431,16 +1448,23 @@ pg_init_context() {
   PG_CONTAINER="$(find_container 'postgres')"
 
   if [[ "${NODETYPE}" == "database" ]]; then
-    if [[ -z "${PG_CONTAINER}" ]]; then
-      fail "No PostgreSQL container found on dedicated database host"
-      return 1
-    fi
-    PG_EXEC_MODE="container"
+    pg_load_global_pg_port
     PG_USERNAME="$(pg_admin_username)"
     [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="postgres"
+    [[ -z "${PG_PASSWORD}" ]] && PG_PASSWORD="$(pg_admin_password)"
     PG_DATABASE="postgres"
-    info "PostgreSQL mode: dedicated database host (${PG_CONTAINER})"
-    return 0
+    if [[ -n "${PG_CONTAINER}" ]]; then
+      PG_EXEC_MODE="container"
+      info "PostgreSQL mode: dedicated database host (${PG_CONTAINER})"
+      return 0
+    fi
+    if have psql; then
+      PG_EXEC_MODE="local"
+      info "PostgreSQL mode: native/local server on database host"
+      return 0
+    fi
+    fail "No PostgreSQL container or local psql client found on database host"
+    return 1
   fi
 
   local db_user db_name
@@ -1507,6 +1531,14 @@ pg_run_sql() {
     else
       out="$(exec_in "${PG_CONTAINER}" psql -v ON_ERROR_STOP=1 -U "${user}" -d "${db}" -Atqc "${sql}" 2>/dev/null)" || rc=$?
     fi
+  elif [[ "${PG_EXEC_MODE}" == "local" ]]; then
+    if [[ -n "${pass}" ]]; then
+      out="$(PGPASSWORD="${pass}" psql -v ON_ERROR_STOP=1 -h localhost -p "${DB_PORT}" \
+        -U "${user}" -d "${db}" -Atqc "${sql}" 2>/dev/null)" || rc=$?
+    else
+      out="$(psql -v ON_ERROR_STOP=1 -h localhost -p "${DB_PORT}" \
+        -U "${user}" -d "${db}" -Atqc "${sql}" 2>/dev/null)" || rc=$?
+    fi
   elif [[ "${PG_EXEC_MODE}" == "host" && -n "${DB_HOST}" ]]; then
     if [[ -n "${pass}" ]]; then
       out="$(PGPASSWORD="${pass}" psql -v ON_ERROR_STOP=1 -h "${DB_HOST}" -p "${DB_PORT}" \
@@ -1560,6 +1592,26 @@ pg_check_ready() {
     fi
     fail "PostgreSQL (${PG_CONTAINER}) not ready (pg_isready failed)"
     return 1
+  fi
+
+  if [[ "${PG_EXEC_MODE}" == "local" ]]; then
+    if have pg_isready && pg_isready -q -h localhost -p "${DB_PORT}" 2>/dev/null; then
+      pass "Local PostgreSQL accepting connections (pg_isready on localhost:${DB_PORT})"
+    elif pg_run_sql 'SELECT 1;' postgres postgres >/dev/null 2>&1; then
+      pass "Local PostgreSQL accepting SQL connections on localhost:${DB_PORT}"
+    else
+      fail "Local PostgreSQL not ready on localhost:${DB_PORT}"
+      return 1
+    fi
+    local conns max_conn
+    conns="$(pg_run_sql 'SELECT count(*) FROM pg_stat_activity;' postgres postgres 2>/dev/null)"
+    max_conn="$(pg_run_sql 'SHOW max_connections;' postgres postgres 2>/dev/null)"
+    if [[ "${conns}" =~ ^[0-9]+$ && "${max_conn}" =~ ^[0-9]+$ ]]; then
+      info "Active backends: ${conns} / ${max_conn} max_connections"
+    elif [[ "${VERBOSE}" -eq 1 && -n "${conns}" ]]; then
+      detail "Active backends: ${conns}"
+    fi
+    return 0
   fi
 
   if [[ "${PG_EXEC_MODE}" == "host" && -n "${DB_HOST}" ]]; then
@@ -1860,8 +1912,8 @@ pg_check_hstore_extension() {
   fi
 
   local hub_db hub_user
-  hub_db="$(pg_default_database automationhub)"
-  hub_user="$(pg_default_username automationhub)"
+  hub_db="$(pg_component_setting hub database)"
+  hub_user="$(pg_component_setting hub username)"
   if [[ "${NODETYPE}" == "automationhub" ]]; then
     [[ -n "${PG_DATABASE}" ]] && hub_db="${PG_DATABASE}"
     [[ -n "${PG_USERNAME}" ]] && hub_user="${PG_USERNAME}"
@@ -2075,11 +2127,16 @@ check_database() {
   local pg; pg="$(find_container 'postgres')"
   if [[ -n "${pg}" ]]; then
     pass "PostgreSQL container present (${pg})"
+    check_database_placement
+  elif have psql; then
+    info "No PostgreSQL container — checking native/local PostgreSQL service"
+    if podman info >/dev/null 2>&1; then
+      check_database_placement
+    fi
   else
-    fail "No PostgreSQL container found on database host"
+    fail "No PostgreSQL container or psql client found on database host"
+    return
   fi
-
-  check_database_placement
 
   if ! pg_init_context; then
     return
@@ -2545,6 +2602,25 @@ check_infra_port() {
   fi
 }
 
+# Dedicated database hosts: host listener when published; warn (not fail) when
+# PostgreSQL runs in a rootless container that binds pod-internally only.
+check_database_listener_port() {
+  local pg; pg="$(find_container 'postgres')"
+  if port_listening "${DB_PORT}"; then
+    pass "Listening on ${DB_PORT}/tcp (PostgreSQL)"
+    return
+  fi
+  if [[ -n "${pg}" ]]; then
+    warn "PostgreSQL container present (${pg}) but ${DB_PORT}/tcp not host-listening (may bind pod-internally)"
+    return
+  fi
+  if have pg_isready && pg_isready -q -h localhost -p "${DB_PORT}" 2>/dev/null; then
+    pass "PostgreSQL accepting connections on localhost:${DB_PORT} (pg_isready)"
+    return
+  fi
+  fail "Not listening on ${DB_PORT}/tcp (PostgreSQL required for nodetype 'database')"
+}
+
 check_ports_existing() {
   subsection "Local listeners:"
 
@@ -2567,11 +2643,7 @@ check_ports_existing() {
       fi
       ;;
     database)
-      if port_listening "${DB_PORT}"; then
-        pass "Listening on ${DB_PORT}/tcp (PostgreSQL)"
-      else
-        fail "Not listening on ${DB_PORT}/tcp (PostgreSQL required for nodetype 'database')"
-      fi
+      check_database_listener_port
       ;;
     redis)
       if port_listening "${REDIS_PORT}"; then
@@ -2884,7 +2956,15 @@ if [[ "${NO_HEADER}" -eq 0 ]]; then
   printf 'Node type: %s   Host: %s   %s\n' "${NODETYPE}" "$(hostname -f 2>/dev/null || hostname)" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
 fi
 
-if [[ "${PREINSTALL}" -eq 0 ]]; then
+if [[ "${PREINSTALL}" -eq 1 ]]; then
+  check_ports
+  check_prerequisites
+  preflight
+  common_checks
+  if [[ "${NODETYPE}" == "database" ]]; then
+    check_database
+  fi
+else
   # Resolve whether the database is external: explicit flag, OR no local
   # PostgreSQL container present (auto-detect). Affects secret + DB validation.
   if [[ "${NODETYPE}" == "database" ]]; then
@@ -2906,18 +2986,16 @@ if [[ "${PREINSTALL}" -eq 0 ]]; then
   else
     REDIS_EXTERNAL=0
   fi
-fi
 
-# Local listener / port availability checks follow outbound connectivity in the
-# combined Network section when run from the playbook.
-check_ports
+  # Local listener / port availability checks follow outbound connectivity in the
+  # combined Network section when run from the playbook.
+  check_ports
 
-check_prerequisites
-preflight
+  check_prerequisites
+  preflight
 
-common_checks
+  common_checks
 
-if [[ "${PREINSTALL}" -eq 0 ]]; then
   case "${NODETYPE}" in
     automationgateway)        check_gateway ;;
     automationcontroller)     check_controller ;;

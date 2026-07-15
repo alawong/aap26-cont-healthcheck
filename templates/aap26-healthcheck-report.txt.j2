@@ -2,7 +2,7 @@ AAP 2.6 Containerised Health Check - Full Report
 ================================================================================
 SUMMARY
 
-{% for host in aap_healthcheck_hosts -%}
+{% for host in aap_healthcheck_hosts + aap_healthcheck_database_hosts | default([]) -%}
 {% set report = hostvars[host].aap_healthcheck_report | default(none) -%}
 {{ '%-40s  nodetype=%-24s  %s' | format(
   host,
@@ -35,7 +35,7 @@ No host profile data available for cluster consistency check.
 {% endfor -%}
 {% endif -%}
 
-{% for host in aap_healthcheck_hosts -%}
+{% for host in aap_healthcheck_hosts + aap_healthcheck_database_hosts | default([]) -%}
 {% set report = hostvars[host].aap_healthcheck_report | default(none) -%}
 {% if report -%}
 ================================================================================

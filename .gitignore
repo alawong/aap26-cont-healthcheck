@@ -2,3 +2,4 @@ reports/*
 inventory
 password.txt
 ansible.cfg
+context/

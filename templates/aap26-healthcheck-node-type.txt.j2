@@ -1,7 +1,0 @@
-{%- if 'hop_nodes' in group_names -%}
-hop_nodes
-{%- elif (receptor_type | default('')) == 'hop' -%}
-hop_nodes
-{%- else -%}
-{{ group_names | difference(['all']) | first }}
-{%- endif -%}

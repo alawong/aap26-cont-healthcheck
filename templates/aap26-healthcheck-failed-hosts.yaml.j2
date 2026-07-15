@@ -1,6 +1,6 @@
 #jinja2: lstrip_blocks: True, trim_blocks: True
 {%- set ns = namespace(failed=[]) -%}
-{%- for h in aap_healthcheck_hosts -%}
+{%- for h in aap_healthcheck_hosts + aap_healthcheck_database_hosts | default([]) -%}
 {%- set report = hostvars[h].aap_healthcheck_report | default(none) -%}
 {%- if report and (report.failed | bool) -%}
 {%- set ns.failed = ns.failed + [h] -%}

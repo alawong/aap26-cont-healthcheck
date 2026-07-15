@@ -11,24 +11,80 @@ state. It never restarts services, edits config, or writes files.
 
 ## Requirements
 
-- **Run as the install user**, not root. Containerized AAP 2.6 runs as rootless
-Podman under a dedicated user with systemd *user* units. Run this in a real
-login session so `XDG_RUNTIME_DIR` is set (e.g. `su - <user>`,
+The playbooks and healthcheck script depend on the packages below. Nothing
+beyond `ansible.builtin` is used — there are no third-party Ansible
+collections.
+
+### Ansible collections
+
+| Collection | Version | Notes |
+| ---------- | ------- | ----- |
+| `ansible.builtin` | (included with ansible-core) | All playbook tasks use built-in modules only (`script`, `set_fact`, `wait_for`, `file`, `template`, `fail`). |
+| — | — | **No external collections** (`community.*`, `ansible.posix`, etc.) are required. |
+
+Install **ansible-core 2.14+** on the control node (uses the `ansible.builtin.script`
+module, `from_yaml` filter, and the `now()` template function).
+
+### Python packages
+
+| Where | Package | Required | Notes |
+| ----- | ------- | -------- | ----- |
+| Control node | `ansible-core` | Yes | Playbook driver; 2.14 or newer. |
+| Control node | `PyYAML` | Yes | Pulled in by ansible-core; used by the `from_yaml` filter when parsing generated YAML snippets. |
+| Control node | `cryptography` | Yes | Pulled in by ansible-core; decrypts the vault-encrypted `aap_api_token`. |
+| Managed nodes | Python 3 | Yes | Required because both playbooks set `gather_facts: true`. |
+| Managed nodes | *(none via pip)* | — | The healthcheck script calls the system `python3` interpreter when present; it uses the standard library only (`json`). No pip packages are installed on nodes by this project. |
+
+No additional Python packages beyond a normal ansible-core install are needed on
+the control node.
+
+### System packages
+
+#### Control node
+
+- A standard Ansible control-node setup (SSH client, etc.) is sufficient. The
+  playbooks copy `scripts/aap26-healthcheck.sh` to each node and run it
+  remotely; no extra RPMs or apt packages are required on the controller itself.
+
+#### Managed nodes (AAP deployment hosts)
+
+Run checks **as the container install user**, not root. Containerized AAP 2.6
+runs as rootless Podman under a dedicated user with systemd *user* units. Use a
+real login session so `XDG_RUNTIME_DIR` is set (e.g. `su - <user>`,
 `machinectl shell`, or an SSH login as that user) — `sudo su` does not set it
 up correctly and `systemctl --user` / rootless Podman will misbehave.
-- **bash 4.4+** (RHEL 9/10 ship 5.x).
-- **Podman 4.5+** — the secret validation uses `podman secret exists`.
-- **iproute2** (`ss`) for the port-listener checks.
-- **curl** for the API probes.
-- Optional: `rpm` (container-selinux check), `ausearch`/`journalctl` access
-(SELinux denial scan), `sestatus` (policy detail).
 
-The script degrades gracefully when an optional tool or permission is missing —
-it reports INFO/WARN rather than crashing.
+**Required** — the script validates these before any checks run and exits with
+code `1` if any are missing:
 
-Before any checks run, the script validates that the required RPMs — `iproute`
-(provides `ss`; accepted as `iproute2` on non-RHEL hosts), `curl`, and `podman`
-— are installed, and aborts with exit code `1` if any are missing.
+| Command / capability | RHEL package (typical) | Notes |
+| -------------------- | ---------------------- | ----- |
+| `bash` 4.4+ | `bash` | RHEL 9/10 ship 5.x. |
+| `ss` | `iproute` (or `iproute2` on non-RHEL) | Port-listener validation. |
+| `curl` | `curl` | API and HTTP probes. |
+| `podman` 4.5+ | `podman` | Container inspection; secret validation uses `podman secret exists`. |
+
+**Optional** — checks degrade gracefully (INFO/WARN) when a tool is missing or
+a permission is insufficient; they do not abort the run:
+
+| Command / capability | RHEL package (typical) | Used for |
+| -------------------- | ---------------------- | -------- |
+| `getenforce`, `sestatus` | `libselinux-utils`, `policycoreutils` | SELinux mode and policy detail. |
+| `container-selinux` | `container-selinux` | Rootless Podman labeling (via `rpm -q`). |
+| `rpm` | `rpm` | RPM-based prerequisite validation on RHEL hosts. |
+| `python3` | `python3` | JSON parsing (gateway routing, controller instances/mesh, Hub Pulp status). |
+| `timeout` | `coreutils` | External DB/Redis TCP reachability probes. |
+| `openssl` | `openssl` | TLS certificate expiry checks. |
+| `free` | `procps-ng` | Memory and swap reporting. |
+| `systemctl`, `loginctl`, `timedatectl`, `journalctl` | `systemd` | User units, linger, NTP, journal access. |
+| `chronyc` | `chrony` | Extra NTP detail when `timedatectl` is unavailable. |
+| `getent` | `glibc-common` / `bind-utils` | Hostname / forward-DNS consistency. |
+| `ausearch` | `audit` | SELinux AVC denial scan (needs audit log read access). |
+| `redis-cli` | `redis` | Redis connectivity beyond TCP when an external Redis host is configured. |
+| `psql` | `postgresql` | External PostgreSQL SQL checks from non-DB nodes. |
+
+On non-RHEL hosts without `rpm`, the script verifies the required **commands**
+(`ss`, `curl`, `podman`) directly instead of checking RPM names.
 
 ## Installation
 
@@ -102,14 +158,58 @@ AAP_TOKEN="$(cat ~/.aap/token)" \
 **AAP installation inventory**, then writes a consolidated report under
 `reports/` on the control node.
 
-### Requirements
+In addition to the [Requirements](#requirements) above, running the playbooks
+also needs:
 
-- Ansible 2.14+ (uses the `ansible.builtin.script` module).
 - Your AAP 2.6 installer `inventory` file.
 - SSH (or other configured transport) access to each node **as the container
-install user** — the same user used by the AAP installer.
-- The **Ansible Vault password** used to encrypt `aap_api_token` in the playbook
-(see below).
+  install user** — the same user used by the AAP installer.
+- The **Ansible Vault password** used to encrypt `aap_api_token` in the
+  healthcheck playbook (see below).
+
+### External / managed PostgreSQL
+
+The playbooks do **not** require a `[database]` inventory group when PostgreSQL
+is managed outside AAP. Set the endpoint in inventory variables instead — the
+playbooks resolve the host in this order:
+
+1. First host in `[database]` when that group exists (AAP-managed local DB)
+2. `gateway_pg_host`, then `controller_pg_host`, `hub_pg_host`, `eda_pg_host`
+3. Global `pg_host`
+
+Port resolution uses `postgresql_port`, then `gateway_pg_port`,
+`controller_pg_port`, `hub_pg_port`, `eda_pg_port`, `pg_port`, or
+`install_pg_port`, defaulting to 5432.
+
+When a host is resolved, the playbooks pass `--db-host HOST:PORT` to the
+healthcheck script (which implies external-DB mode) and add a TCP connectivity
+check from each application node. The `*_pg_*` credentials and related inventory
+variables are still exported to the script environment automatically.
+
+When `[database]` is empty but PostgreSQL hostnames are set in inventory
+(`pg_host`, `gateway_pg_host`, `controller_pg_host`, `hub_pg_host`,
+`eda_pg_host`), the playbooks register those hosts with
+`ansible.builtin.add_host` and run database checks over **SSH** on the
+PostgreSQL server itself:
+
+- **`aap26-healthcheck.yml`** — `--nodetype database` (post-install checks:
+  server settings, all component databases, connection limits, replication,
+  disk, **hstore** in `hub_pg_database`)
+- **`aap26-preinstall.yml`** — `--preinstall --nodetype database` (host
+  readiness, free PostgreSQL port, and the same database validation checks
+  before install)
+
+Requirements for add_host database checks:
+
+- The `pg_host` / `*_pg_host` value must be an **SSH-reachable server** (not a
+  managed cloud endpoint such as RDS with no shell access).
+- SSH uses `ansible_user` and `ansible_ssh_private_key_file` from `[all:vars]`
+  (override with `aap_healthcheck_database_ssh_*` in `vars/main.yml` if needed).
+- The target host needs **`psql`** (postgresql client/server) for native
+  PostgreSQL, or a rootless **Podman postgres** container for containerized DB.
+- Provide `postgresql_admin_*` or `postgres_admin_*` credentials in inventory for
+  server-level checks, and `hub_pg_database` / `hub_pg_*` for Hub hstore
+  validation.
 
 ### API token (Ansible Vault)
 
@@ -230,10 +330,11 @@ FAIL.
 
 - **Preflight** — Podman present and reachable, rootless flag, running user,
 `XDG_RUNTIME_DIR`, and the API auth mode.
-- **Hostname (FQDN)** — the system hostname must be a fully qualified domain
-name (FAIL on a short name, IP address, or `localhost`*), with best-effort
-checks that `hostname -f` and forward resolution agree. AAP requires every
-node to have a resolvable FQDN; run the script on each node to cover them all.
+- **Hostname (FQDN)** — validates a fully qualified domain name (FAIL on a short
+name, IP address, or `localhost`* when neither static nor `hostname -f` is an
+FQDN). When `hostnamectl --static` is short but `hostname -f` resolves to a
+valid FQDN (common on cloud images), the resolvable FQDN is used for pass/fail.
+Forward resolution is checked best-effort via `getent`.
 - **Time synchronization** — clock skew silently breaks TLS validation, OAuth
 tokens, and the receptor mesh, so a node that isn't NTP-synced is flagged
 (via `timedatectl`/`chronyc`).

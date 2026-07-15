@@ -6,6 +6,8 @@ aap_healthcheck_extra_args: []
 aap_healthcheck_inventory_var_pattern: >-
   (gateway|controller|hub|eda)_pg_|^pg_host$|^pg_port$|postgresql_admin_|^postgres_admin_|^postgresql_port$|^install_pg_port$|^receptor_|redis_|^gateway_redis|^eda_redis|^registry_url$|(gateway|controller|hub|eda)_nginx_
 
+aap_healthcheck_node_type: "{{ group_names | difference(['all']) | first }}"
+
 aap_healthcheck_receptor_port: "{{ receptor_port | default(receptor_listener_port) | default(27199) }}"
 
 aap_healthcheck_connectivity_results: []
@@ -13,6 +15,31 @@ aap_healthcheck_connectivity_results: []
 aap_healthcheck_host_pattern: automationgateway:automationcontroller:automationhub:automationeda:database:redis:execution_nodes:hop_nodes
 
 aap_healthcheck_connectivity_timeout: 10
+
+# PostgreSQL endpoint resolved from inventory (no [database] group required).
+aap_healthcheck_pg_host: >-
+  {{ (groups['database'] | default([]) | first)
+     | default(gateway_pg_host, true)
+     | default(controller_pg_host, true)
+     | default(hub_pg_host, true)
+     | default(eda_pg_host, true)
+     | default(pg_host, true)
+     | default('', true) | trim }}
+aap_healthcheck_pg_port: >-
+  {{ postgresql_port
+     | default(gateway_pg_port, true)
+     | default(controller_pg_port, true)
+     | default(hub_pg_port, true)
+     | default(eda_pg_port, true)
+     | default(pg_port, true)
+     | default(install_pg_port, true)
+     | default(5432, true) | int }}
+
+# SSH connection defaults for PostgreSQL hosts added via add_host (falls back to
+# [all:vars] ansible_user / ansible_ssh_private_key_file on the control node).
+aap_healthcheck_database_ssh_user: "{{ ansible_user | default('') }}"
+aap_healthcheck_database_ssh_private_key_file: "{{ ansible_ssh_private_key_file | default('') }}"
+aap_healthcheck_database_ssh_common_args: "{{ ansible_ssh_common_args | default('') }}"
 
 # Vault-encrypted API token for post-install healthcheck API probes.
 aap_api_token: !vault |
