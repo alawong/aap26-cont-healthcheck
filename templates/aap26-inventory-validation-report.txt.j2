@@ -1,0 +1,29 @@
+AAP 2.6 Inventory Validation Report
+================================================================================
+Generated: {{ aap_healthcheck_report_timestamp_display | default('') }} UTC
+Environment: {{ env | default('n/a') }}
+
+This report is informational and does not fail the playbook by itself.
+Node healthcheck / pre-install failures are reported separately.
+
+SUMMARY
+{% set ns = namespace(pass=0, fail=0, skip=0, info=0, warn=0) -%}
+{% for item in aap_inventory_validation_results | default([]) -%}
+{% if item.status == 'pass' %}{% set ns.pass = ns.pass + 1 -%}
+{% elif item.status == 'fail' %}{% set ns.fail = ns.fail + 1 -%}
+{% elif item.status == 'warn' %}{% set ns.warn = ns.warn + 1 -%}
+{% elif item.status == 'info' %}{% set ns.info = ns.info + 1 -%}
+{% else %}{% set ns.skip = ns.skip + 1 -%}
+{% endif -%}
+{% endfor -%}
+PASS: {{ ns.pass }}   FAIL: {{ ns.fail }}   WARN: {{ ns.warn }}   INFO: {{ ns.info }}   SKIP: {{ ns.skip }}
+Overall: {{ 'FAIL' if ns.fail > 0 else ('WARN' if ns.warn > 0 else 'PASS') }}
+
+CHECKS
+{% for item in aap_inventory_validation_results | default([]) %}
+--------------------------------------------------------------------------------
+[{{ '%-4s' | format(item.status | upper) }}] {{ item.name }}
+  expected: {{ item.expected }}
+  actual:   {{ item.actual }}
+  detail:   {{ item.detail }}
+{% endfor %}

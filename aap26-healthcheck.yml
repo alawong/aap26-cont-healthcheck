@@ -19,7 +19,16 @@
 # pg_host, pg_port, postgresql_admin_*, receptor_* (including receptor_type), redis_*,
 # and registry_url are exported to the healthcheck script automatically.
 # When [database] is empty, pg_host / *_pg_host values are registered with
-# add_host and checked over SSH with --nodetype database.
+# add_host and checked over SSH as an external DB (--external-db). When
+# [database] has hosts, the DB is AAP-managed (do not pass --db-host even if
+# *_pg_* vars are also set).
+#
+# Both playbooks soft-validate site inventory expectations up front (empty
+# [database]; [redis] empty unless redis_mode=cluster then >=6 hosts;
+# client_request_timeout>=300, gateway_main_url set; multi-Hub file backend
+# requires hub_shared_data_path; hub_shared_data_mount_opts is informational).
+# Results are written to aap26-inventory-validation-report.txt and do not abort
+# the run.
 
 - name: Register PostgreSQL hosts from inventory variables
   hosts: localhost
@@ -30,6 +39,10 @@
     - vars/main.yml
 
   tasks:
+    - name: Evaluate soft inventory validation checks
+      ansible.builtin.set_fact:
+        aap_inventory_validation_results: "{{ (lookup('template', 'aap26-inventory-validation-results.yaml.j2') | from_yaml).results }}"
+
     - name: Build unique PostgreSQL hostnames from inventory variables
       ansible.builtin.set_fact:
         aap_healthcheck_inventory_pg_hosts: >-
@@ -298,6 +311,14 @@
         dest: "{{ aap_healthcheck_report_dir }}/aap26-healthcheck-report.txt"
         mode: 0644
       register: aap_healthcheck_report_file
+
+    - name: Create inventory validation report
+      ansible.builtin.template:
+        src: aap26-inventory-validation-report.txt.j2
+        dest: "{{ aap_healthcheck_report_dir }}/aap26-inventory-validation-report.txt"
+        mode: 0644
+      vars:
+        aap_inventory_validation_results: "{{ hostvars['localhost'].aap_inventory_validation_results | default([]) }}"
 
     - name: Fail playbook when any node healthcheck failed
       ansible.builtin.fail:

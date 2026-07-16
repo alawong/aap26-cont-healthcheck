@@ -125,8 +125,10 @@ Options:
                         TCP reachability test to the DB (default port 5432).
   --pg-database NAME  Component database name (inventory: gateway_pg_database,
                         controller_pg_database, hub_pg_database, etc.).
+                        Defaults when unset: gateway, awx, pulp (PAH), eda.
   --pg-username USER  Component database user (inventory: gateway_pg_username,
                         controller_pg_username, hub_pg_username, etc.).
+                        Defaults match the database names above when unset.
   --pg-password PASS  Component database password. Prefer --pg-password-file
                         or the matching inventory *_pg_password variable.
   --pg-password-file FILE
@@ -144,8 +146,10 @@ Options:
   --verbose, -v       Show extra detail (full container list, log excerpts)
   --no-color          Disable colored output
   --preinstall        Pre-install checks for a host with no existing AAP deployment.
-                        Expects required ports to be free, no podman containers
-                        running, and no active AAP systemd user units or secrets.
+                        Expects required ports to be free, no Podman leftovers
+                        (containers/pods/images/volumes/networks/build cache —
+                        equivalent to a clean `podman system reset -f`), no
+                        podman secrets, and no active AAP systemd user units.
   --existing-installation
                       Validate an existing AAP deployment (default).
   --no-header         Omit the title and node-type/host/date banner (for report embedding)
@@ -162,8 +166,9 @@ Component database settings are read from the AAP installer inventory variable
 names in the environment (gateway_pg_*, controller_pg_*, hub_pg_*, eda_pg_*,
 postgresql_admin_* or postgres_admin_*, pg_port, etc.). The healthcheck
 playbook exports matching inventory variables automatically.
+PAH (Automation Hub) database defaults to 'pulp' when hub_pg_database is unset.
 When postgres_admin_username and postgres_admin_password (or postgresql_admin_*)
-are both set, server settings, hstore, and database owner checks are skipped.
+are both set, server settings, hstore, database owner, and privilege checks are skipped.
 Password precedence: --pg-password > --pg-password-file > inventory *_pg_password.
 
 Exit codes: 0 = no failures, 1 = one or more FAIL checks.
@@ -812,6 +817,39 @@ hostname_is_fqdn() {
 # Every AAP node (controller, gateway, hub, eda, execution) must have a fully
 # qualified domain name as its hostname, resolvable across the cluster. The
 # script runs per node; this validates the local machine's hostname.
+EXPECTED_INSTALL_HOME_ROOT="/opt/AAP"
+
+# Install user home must live under /opt/AAP (site standard for containerized
+# installs — keeps AAP data off the default /home volume).
+check_install_user_home() {
+  section "Install user home directory"
+
+  if is_external_database_host; then
+    info "External/native database host — skipping /opt/AAP install-home check"
+    return
+  fi
+
+  local user home root
+  user="$(id -un)"
+  home="$(getent passwd "${user}" 2>/dev/null | cut -d: -f6)"
+  [[ -z "${home}" ]] && home="${HOME:-}"
+  home="${home%/}"
+  root="${EXPECTED_INSTALL_HOME_ROOT%/}"
+
+  if [[ -z "${home}" ]]; then
+    fail "Could not determine home directory for install user '${user}'"
+    return
+  fi
+
+  info "Install user '${user}' home directory: ${home}"
+
+  if [[ "${home}" == "${root}" || "${home}" == "${root}/"* ]]; then
+    pass "Install user home is under ${root}"
+  else
+    fail "Install user home is '${home}' — expected under ${root} (e.g. ${root} or ${root}/${user})"
+  fi
+}
+
 check_hostname() {
   section "Hostname (FQDN)"
 
@@ -1064,6 +1102,9 @@ emit_host_profile_json() {
 # ----------------------------- pre-install state -----------------------------
 # Before the AAP installer runs, the install user should have a clean Podman
 # state: no running containers, no active AAP quadlets, and linger enabled.
+# Podman storage must also be empty of leftovers equivalent to what
+# `podman system reset -f` removes (containers, pods, images, volumes,
+# non-default networks, build cache, machines).
 check_preinstall_state() {
   section "Install readiness"
 
@@ -1077,7 +1118,9 @@ check_preinstall_state() {
     return
   fi
 
-  local u linger units secrets leftover names running
+  local u linger units secrets leftover
+  local pods images volumes networks machines build_cache dirty=0
+  local reset_hint="podman system reset -f"
 
   u="$(id -un)"
   if ! have loginctl; then
@@ -1091,21 +1134,94 @@ check_preinstall_state() {
     fi
   fi
 
-  running="$(podman ps --format '{{.Names}}' 2>/dev/null | grep -c . || true)"
-  if [[ "${running}" -gt 0 ]]; then
-    names="$(podman ps --format '{{.Names}}' 2>/dev/null)"
-    fail "${running} podman container(s) still running — stop/remove before install:"
-    while read -r n; do [[ -n "${n}" ]] && detail "  ${n}"; done <<< "${names}"
-  else
-    pass "No podman containers running"
-  fi
+  subsection "Podman storage (must be clean before install)"
 
-  leftover="$(podman ps -a --format '{{.Names}}' 2>/dev/null | grep -iE "${AAP_CONTAINER_PATTERN}" || true)"
+  # Containers (running + stopped/created) — reset removes all.
+  leftover="$(podman ps -a --format '{{.Names}}' 2>/dev/null || true)"
   if [[ -n "${leftover}" ]]; then
-    warn "Stopped AAP-related containers present from a prior install — remove before reinstall:"
+    dirty=1
+    fail "Podman container(s) present — remove before install (or: ${reset_hint}):"
     while read -r n; do [[ -n "${n}" ]] && detail "  ${n}"; done <<< "${leftover}"
   else
-    pass "No leftover AAP-related containers"
+    pass "No podman containers (running or stopped)"
+  fi
+
+  # Pods
+  if podman pod ps >/dev/null 2>&1; then
+    pods="$(podman pod ps --format '{{.Name}}' 2>/dev/null || true)"
+    if [[ -n "${pods}" ]]; then
+      dirty=1
+      fail "Podman pod(s) present — remove before install (or: ${reset_hint}):"
+      while read -r n; do [[ -n "${n}" ]] && detail "  ${n}"; done <<< "${pods}"
+    else
+      pass "No podman pods"
+    fi
+  fi
+
+  # Images
+  images="$(podman images -q 2>/dev/null || true)"
+  if [[ -n "${images}" ]]; then
+    dirty=1
+    local img_count
+    img_count="$(printf '%s\n' "${images}" | grep -c . || true)"
+    fail "${img_count} podman image(s) present — remove before install (or: ${reset_hint})"
+    if [[ "${VERBOSE}" -eq 1 ]]; then
+      podman images --format '{{.Repository}}:{{.Tag}} ({{.ID}})' 2>/dev/null \
+        | while read -r i; do [[ -n "${i}" ]] && detail "  ${i}"; done
+    fi
+  else
+    pass "No podman images"
+  fi
+
+  # Volumes
+  volumes="$(podman volume ls -q 2>/dev/null || true)"
+  if [[ -n "${volumes}" ]]; then
+    dirty=1
+    fail "Podman volume(s) present — remove before install (or: ${reset_hint}):"
+    while read -r n; do [[ -n "${n}" ]] && detail "  ${n}"; done <<< "${volumes}"
+  else
+    pass "No podman volumes"
+  fi
+
+  # Networks — reset removes all except defaults recreated on next use.
+  # Ignore built-in/default names that appear on a clean system.
+  networks="$(podman network ls --format '{{.Name}}' 2>/dev/null \
+    | grep -vE '^(podman|host|none|pasta|slirp4netns)$' || true)"
+  if [[ -n "${networks}" ]]; then
+    dirty=1
+    fail "Non-default podman network(s) present — remove before install (or: ${reset_hint}):"
+    while read -r n; do [[ -n "${n}" ]] && detail "  ${n}"; done <<< "${networks}"
+  else
+    pass "No non-default podman networks"
+  fi
+
+  # Build cache (shown by podman system df when present)
+  if podman system df >/dev/null 2>&1; then
+    build_cache="$(podman system df 2>/dev/null | awk 'BEGIN{IGNORECASE=1} $1=="Build" && $2=="Cache"{print $3; exit}')"
+    if [[ -z "${build_cache}" || "${build_cache}" == "0" || "${build_cache}" == "0B" || "${build_cache}" == "0b" ]]; then
+      pass "No podman build cache"
+    else
+      dirty=1
+      fail "Podman build cache present (total ${build_cache}) — clear before install (or: ${reset_hint})"
+    fi
+  fi
+
+  # Machines (mostly irrelevant on server installs, but covered by reset)
+  if podman machine list -q >/dev/null 2>&1; then
+    machines="$(podman machine list -q 2>/dev/null || true)"
+    if [[ -n "${machines}" ]]; then
+      dirty=1
+      fail "Podman machine(s) present — remove before install (or: ${reset_hint}):"
+      while read -r n; do [[ -n "${n}" ]] && detail "  ${n}"; done <<< "${machines}"
+    else
+      pass "No podman machines"
+    fi
+  fi
+
+  if [[ "${dirty}" -eq 1 ]]; then
+    info "To wipe all Podman storage for this user: ${reset_hint}"
+  else
+    pass "Podman storage is clean (equivalent to post '${reset_hint}')"
   fi
 
   if have systemctl; then
@@ -1121,21 +1237,110 @@ check_preinstall_state() {
     info "systemctl not available; skipping AAP unit check"
   fi
 
+  # Secrets are not always listed in `podman system reset` docs, but leftover
+  # installer secrets will conflict with a fresh AAP install.
   if podman secret ls >/dev/null 2>&1; then
-    secrets="$(podman secret ls --format '{{.Name}}' 2>/dev/null \
-      | grep -iE 'aap|automation|gateway|controller|hub|eda|postgres|redis|receptor|awx' || true)"
+    secrets="$(podman secret ls --format '{{.Name}}' 2>/dev/null || true)"
     if [[ -n "${secrets}" ]]; then
-      warn "Podman secrets from a prior install are present — remove before fresh install:"
+      fail "Podman secret(s) present — remove before install (podman secret rm -a):"
       while read -r s; do [[ -n "${s}" ]] && detail "  ${s}"; done <<< "${secrets}"
     else
-      pass "No AAP-related podman secrets present"
+      pass "No podman secrets present"
     fi
   fi
 }
 
 # ----------------------------- common checks -------------------------------
+# Site default / inventory-driven HTTP timeout (cascades into Nginx/Envoy).
+EXPECTED_CLIENT_REQUEST_TIMEOUT_DEFAULT=300
+EXPECTED_HUB_SHARED_DATA_MOUNT_OPTS='rw,sync,hard,noatime,vers=4.1,context="system_u:object_r:container_file_t:s0"'
+
+# Convert Nginx/Envoy timeout literals (300s, 300, 300000ms) to integer seconds.
+timeout_to_seconds() {
+  local raw="${1:-}" val unit
+  raw="$(printf '%s' "${raw}" | tr -d '[:space:];')"
+  [[ -z "${raw}" ]] && return 1
+  if [[ "${raw}" =~ ^([0-9]+)(ms|s|m|h)?$ ]]; then
+    val="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]:-s}"
+    case "${unit}" in
+      ms) printf '%s' "$((val / 1000))" ;;
+      s|"") printf '%s' "${val}" ;;
+      m) printf '%s' "$((val * 60))" ;;
+      h) printf '%s' "$((val * 3600))" ;;
+      *) return 1 ;;
+    esac
+    return 0
+  fi
+  return 1
+}
+
+# Verify client_request_timeout cascaded into ~/aap Nginx/Envoy configs.
+# Runs for every node type; WARN when this host has no timeout configs.
+check_client_request_timeout() {
+  [[ "${PREINSTALL}" -eq 1 ]] && return 0
+
+  section "client_request_timeout configuration"
+
+  local expected found_any=0 matched=0 too_low="" sample=""
+  local aap_root conf_file line key val secs
+
+  expected="${client_request_timeout:-}"
+  if [[ -z "${expected}" || ! "${expected}" =~ ^[0-9]+$ ]]; then
+    expected="${EXPECTED_CLIENT_REQUEST_TIMEOUT_DEFAULT}"
+    info "client_request_timeout not in environment — expecting site default ${expected}s"
+  else
+    info "Inventory client_request_timeout=${expected}s"
+  fi
+
+  aap_root="${HOME}/aap"
+  if [[ ! -d "${aap_root}" ]]; then
+    warn "No ${aap_root} directory — cannot verify client_request_timeout on this node (${NODETYPE})"
+    return 0
+  fi
+
+  while IFS= read -r conf_file; do
+    [[ -f "${conf_file}" ]] || continue
+    while IFS= read -r line; do
+      key=""; val=""
+      if [[ "${line}" =~ proxy_read_timeout[[:space:]]+([^[:space:];]+) ]]; then
+        key="proxy_read_timeout"; val="${BASH_REMATCH[1]}"
+      elif [[ "${line}" =~ uwsgi_read_timeout[[:space:]]+([^[:space:];]+) ]]; then
+        key="uwsgi_read_timeout"; val="${BASH_REMATCH[1]}"
+      elif [[ "${line}" =~ request_timeout:[[:space:]]*([^[:space:]\"]+) ]]; then
+        key="request_timeout"; val="${BASH_REMATCH[1]%\}}"
+        val="${val%\'}"
+        val="${val%,}"
+      else
+        continue
+      fi
+      secs="$(timeout_to_seconds "${val}" || true)"
+      [[ -z "${secs}" ]] && continue
+      found_any=1
+      sample="${sample:+${sample}; }${key}=${val} (${conf_file#"${HOME}/"})"
+      if [[ "${secs}" -eq "${expected}" ]]; then
+        matched=1
+      elif [[ "${secs}" -lt "${expected}" ]]; then
+        too_low="${too_low:+${too_low}; }${key}=${val} in ${conf_file#"${HOME}/"}"
+      fi
+    done < <(grep -Eih 'proxy_read_timeout|uwsgi_read_timeout|request_timeout' "${conf_file}" 2>/dev/null || true)
+  done < <(find "${aap_root}" \( -name '*.conf' -o -name '*.yml' -o -name '*.yaml' -o -name '*.json' \) 2>/dev/null)
+
+  if [[ "${matched}" -eq 1 ]]; then
+    pass "Found timeout directive(s) matching client_request_timeout=${expected}s under ${aap_root}"
+    detail "${sample}"
+  elif [[ -n "${too_low}" ]]; then
+    fail "Timeout directives under ${aap_root} are below client_request_timeout=${expected}s: ${too_low}"
+  elif [[ "${found_any}" -eq 1 ]]; then
+    warn "Timeout directives found under ${aap_root} but none equal ${expected}s — review: ${sample}"
+  else
+    warn "No Nginx/Envoy timeout directives found under ${aap_root} on this ${NODETYPE} node"
+  fi
+}
+
 common_checks() {
   check_hostname
+  check_install_user_home
   check_time_sync
   if is_external_database_host; then
     info "External/native database host — skipping rootless subuid/subgid checks"
@@ -1183,6 +1388,8 @@ common_checks() {
   done
 
   check_selinux
+
+  check_client_request_timeout
 
   if [[ "${PREINSTALL}" -eq 1 ]]; then
     check_preinstall_state
@@ -1455,7 +1662,7 @@ check_redis_node() {
 }
 
 # External/managed databases configured with admin credentials are provisioned
-# by the installer — skip settings, hstore, and owner validation in that case.
+# by the installer — skip settings, hstore, owner, and privilege validation then.
 pg_skip_provisioned_db_checks() {
   [[ -n "$(pg_admin_username)" && -n "$(pg_admin_password)" ]]
 }
@@ -1496,7 +1703,7 @@ check_postgres() {
 
   pg_maybe_check_version
   if pg_skip_provisioned_db_checks; then
-    info "PostgreSQL admin credentials supplied — skipping server settings, hstore, and database owner checks"
+    info "PostgreSQL admin credentials supplied — skipping server settings, hstore, database owner, and privilege checks"
   else
     pg_check_server_settings
   fi
@@ -1508,7 +1715,8 @@ check_postgres() {
 }
 
 # Default component database/user names for containerized AAP when inventory vars
-# are not supplied (installer-managed databases).
+# are not supplied (installer-managed databases). PAH uses 'pulp'; override with
+# hub_pg_database / hub_pg_username in inventory when customized.
 pg_default_database() {
   case "${1}" in
     automationgateway)        printf '%s' "gateway" ;;
@@ -1997,6 +2205,7 @@ pg_should_check_hstore() {
 }
 
 # Hub migrations require the hstore extension (Red Hat PostgreSQL requirements).
+# Database name: hub_pg_database from inventory, else default 'pulp'.
 pg_check_hstore_extension() {
   if pg_skip_provisioned_db_checks; then
     return 0
@@ -2040,6 +2249,8 @@ pg_check_hstore_extension() {
   fail "hstore is available (default ${avail_default:-?}) but NOT installed in '${hub_db}' — run: CREATE EXTENSION hstore;"
 }
 
+# Installer defaults for component DB names/users. Inventory *_pg_database /
+# *_pg_username override these (e.g. hub_pg_database for a non-default PAH DB).
 pg_default_for_component() {
   local component="$1" field="$2" val=""
   case "${field}" in
@@ -2057,6 +2268,7 @@ pg_default_for_component() {
   esac
 }
 
+# Resolve component PG setting: inventory ${component}_pg_${field}, else default.
 pg_component_setting() {
   local component="$1" field="$2" default_val="" val=""
   local varname="${component}_pg_${field}"
@@ -2173,6 +2385,31 @@ pg_check_aap_database_owner() {
   return 1
 }
 
+# Database-level ALL PRIVILEGES = CONNECT + CREATE + TEMPORARY.
+# Run only when postgres_admin_* / postgresql_admin_* are not both set.
+pg_check_aap_database_privileges() {
+  local component="$1" db="$2" user="$3"
+  local row has_connect has_create has_temp missing=""
+
+  row="$(pg_run_sql "SELECT has_database_privilege('${user//\'/\'\'}', '${db//\'/\'\'}', 'CONNECT')::text || ',' || has_database_privilege('${user//\'/\'\'}', '${db//\'/\'\'}', 'CREATE')::text || ',' || has_database_privilege('${user//\'/\'\'}', '${db//\'/\'\'}', 'TEMPORARY')::text;" postgres postgres 2>/dev/null)"
+  if [[ -z "${row}" ]]; then
+    warn "Could not verify privileges for '${user}' on database '${db}' (${component})"
+    return 1
+  fi
+
+  IFS=',' read -r has_connect has_create has_temp <<< "${row}"
+  [[ "${has_connect}" == "true" ]] || missing="${missing:+${missing}, }CONNECT"
+  [[ "${has_create}" == "true" ]] || missing="${missing:+${missing}, }CREATE"
+  [[ "${has_temp}" == "true" ]] || missing="${missing:+${missing}, }TEMPORARY"
+
+  if [[ -z "${missing}" ]]; then
+    pass "Database '${db}' (${component}) user '${user}' has ALL privileges (CONNECT, CREATE, TEMPORARY)"
+    return 0
+  fi
+  fail "Database '${db}' (${component}) user '${user}' missing privilege(s): ${missing} — expected ALL on this database"
+  return 1
+}
+
 pg_check_all_aap_databases() {
   local component db user pass exists
   for component in gateway controller hub eda; do
@@ -2197,6 +2434,7 @@ pg_check_all_aap_databases() {
 
     if ! pg_skip_provisioned_db_checks; then
       pg_check_aap_database_owner "${component}" "${db}" "${user}"
+      pg_check_aap_database_privileges "${component}" "${db}" "${user}"
     fi
   done
 }
@@ -2246,7 +2484,7 @@ check_database() {
 
   pg_check_version
   if pg_skip_provisioned_db_checks; then
-    info "PostgreSQL admin credentials supplied — skipping server settings, hstore, and database owner checks"
+    info "PostgreSQL admin credentials supplied — skipping server settings, hstore, database owner, and privilege checks"
   else
     pg_check_server_settings
     if pg_should_check_hstore; then
@@ -2927,14 +3165,16 @@ check_controller() {
 
 # ------------------------------ node: hub ----------------------------------
 # Shared NFS storage is required for multi-instance Hub with a file backend.
-# Only run when inventory has 2+ automationhub hosts and hub_shared_data_path
-# is set (exported by the playbook from installer inventory).
+# Only run when inventory has 2+ automationhub hosts, hub_shared_data_path is
+# set, and hub_storage_backend is file (default when unset — override explicitly
+# e.g. to s3/azure to skip these NFS checks).
 hub_nfs_checks_applicable() {
-  local hub_count shared_path
+  local hub_count shared_path backend
   hub_count="${AAP_HUB_HOST_COUNT:-0}"
   shared_path="${hub_shared_data_path:-}"
+  backend="$(printf '%s' "${hub_storage_backend:-file}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
   [[ "${hub_count}" =~ ^[0-9]+$ ]] || hub_count=0
-  [[ "${hub_count}" -ge 2 && -n "${shared_path}" ]]
+  [[ "${hub_count}" -ge 2 && -n "${shared_path}" && "${backend}" == "file" ]]
 }
 
 # Resolve an active NFS mount for hub_shared_data_path (host:dir).
@@ -2996,11 +3236,14 @@ check_hub_nfs() {
 
   subsection "Hub shared NFS storage"
 
-  local shared_path mount_opts expected_opts
+  local shared_path expected_opts
+  local mount_line target source fstype options nfs_ver
+  local missing_opt="" opt fstab_line fstab_opts unit_file unit_opts persisted=0
+
   shared_path="${hub_shared_data_path}"
-  mount_opts="${hub_shared_data_mount_opts:-rw,sync,hard}"
+  expected_opts="${hub_shared_data_mount_opts:-${EXPECTED_HUB_SHARED_DATA_MOUNT_OPTS}}"
   info "Multi-Hub inventory (${AAP_HUB_HOST_COUNT} hosts) with hub_shared_data_path=${shared_path}"
-  detail "Expected mount options (hub_shared_data_mount_opts): ${mount_opts}"
+  info "Expected mount options: ${expected_opts}"
 
   if [[ ! "${shared_path}" =~ ^[^:]+:.+$ ]]; then
     fail "hub_shared_data_path must be host:dir (got '${shared_path}')"
@@ -3011,7 +3254,6 @@ check_hub_nfs() {
     warn "nfs-utils / findmnt not found — install nfs-utils to validate Hub NFS mounts"
   fi
 
-  local mount_line target source fstype options nfs_ver
   mount_line="$(hub_nfs_find_mount "${shared_path}" || true)"
   if [[ -z "${mount_line}" ]]; then
     if [[ "${PREINSTALL}" -eq 1 ]]; then
@@ -3019,67 +3261,144 @@ check_hub_nfs() {
     else
       fail "NFS share ${shared_path} is not mounted — required for multi-instance Automation Hub"
     fi
-    return 0
-  fi
-
-  IFS='|' read -r target source fstype options <<< "${mount_line}"
-  pass "Hub NFS share mounted at ${target} (source ${source}, type ${fstype})"
-
-  # Accessible / not a stale mount
-  if [[ -d "${target}" ]] && ls "${target}" >/dev/null 2>&1; then
-    pass "Hub NFS mount ${target} is accessible"
+    # Still check fstab persistence below when possible
   else
-    fail "Hub NFS mount ${target} is not accessible (stale mount or permission denied?)"
-  fi
+    IFS='|' read -r target source fstype options <<< "${mount_line}"
+    pass "Hub NFS share mounted at ${target} (source ${source}, type ${fstype})"
 
-  # RWX: shared storage must allow read, write, and execute
-  if [[ -r "${target}" && -x "${target}" ]]; then
-    if [[ -w "${target}" ]]; then
-      local probe
-      probe="${target}/.aap26-healthcheck-nfs-$$"
-      if touch "${probe}" 2>/dev/null; then
-        rm -f "${probe}" 2>/dev/null || true
-        pass "Hub NFS mount ${target} is writable (RWX)"
+    if [[ -d "${target}" ]] && ls "${target}" >/dev/null 2>&1; then
+      pass "Hub NFS mount ${target} is accessible"
+    else
+      fail "Hub NFS mount ${target} is not accessible (stale mount or permission denied?)"
+    fi
+
+    if [[ -r "${target}" && -x "${target}" ]]; then
+      if [[ -w "${target}" ]]; then
+        local probe
+        probe="${target}/.aap26-healthcheck-nfs-$$"
+        if touch "${probe}" 2>/dev/null; then
+          rm -f "${probe}" 2>/dev/null || true
+          pass "Hub NFS mount ${target} is writable (RWX)"
+        else
+          fail "Hub NFS mount ${target} is not writable — Hub needs RWX on shared storage"
+        fi
       else
         fail "Hub NFS mount ${target} is not writable — Hub needs RWX on shared storage"
       fi
     else
-      fail "Hub NFS mount ${target} is not writable — Hub needs RWX on shared storage"
+      fail "Hub NFS mount ${target} lacks read/execute — Hub needs RWX on shared storage"
+    fi
+
+    # Require site-critical option tokens on the active mount
+    missing_opt=""
+    for opt in rw sync hard noatime; do
+      case ",${options}," in
+        *",${opt},"*) ;;
+        *) missing_opt="${missing_opt:+${missing_opt},}${opt}" ;;
+      esac
+    done
+    if [[ "${options}" != *vers=4.1* && "${options}" != *nfsvers=4.1* ]]; then
+      missing_opt="${missing_opt:+${missing_opt},}vers=4.1"
+    fi
+    if [[ "${options}" != *container_file_t* ]]; then
+      missing_opt="${missing_opt:+${missing_opt},}context=...container_file_t..."
+    fi
+    if [[ -n "${missing_opt}" ]]; then
+      fail "Hub NFS active mount missing option(s): ${missing_opt} (active: ${options})"
+    else
+      pass "Hub NFS active mount options include required site tokens (rw,sync,hard,noatime,vers=4.1,container_file_t)"
+      detail "Active mount options: ${options}"
+    fi
+
+    nfs_ver="$(hub_nfs_version_from_mount "${fstype}" "${options}")"
+    if [[ -z "${nfs_ver}" ]]; then
+      warn "Could not determine NFS protocol version for ${target} (fstype=${fstype}, options=${options})"
+    elif [[ "${nfs_ver}" == "4.1" || "${nfs_ver}" == 4.1* ]]; then
+      pass "Hub NFS protocol version ${nfs_ver}"
+    elif [[ "${nfs_ver}" == 4* ]]; then
+      warn "Hub NFS protocol version ${nfs_ver} — site expects vers=4.1"
+    elif [[ "${nfs_ver}" == 3* || "${nfs_ver}" == "2" ]]; then
+      fail "Hub NFS protocol version ${nfs_ver} — site requires vers=4.1"
+    else
+      info "Hub NFS protocol version ${nfs_ver}"
+    fi
+  fi
+
+  # Persistence: /etc/fstab and/or systemd .mount units
+  subsection "Hub NFS mount persistence"
+  if [[ -r /etc/fstab ]]; then
+    fstab_line="$(awk -v src="${shared_path}" '
+      $1 ~ /^#/ || NF < 4 { next }
+      $1 == src { print; exit }
+    ' /etc/fstab 2>/dev/null || true)"
+    # Also try without trailing slash differences
+    if [[ -z "${fstab_line}" ]]; then
+      fstab_line="$(grep -E "^[[:space:]]*${shared_path%/}(/)?[[:space:]]" /etc/fstab 2>/dev/null | grep -v '^[[:space:]]*#' | head -n1 || true)"
+    fi
+    if [[ -n "${fstab_line}" ]]; then
+      persisted=1
+      fstab_opts="$(awk '{print $4}' <<< "${fstab_line}")"
+      pass "Hub NFS source found in /etc/fstab"
+      detail "fstab: ${fstab_line}"
+      missing_opt=""
+      for opt in rw sync hard noatime; do
+        case ",${fstab_opts}," in
+          *",${opt},"*) ;;
+          *) missing_opt="${missing_opt:+${missing_opt},}${opt}" ;;
+        esac
+      done
+      if [[ "${fstab_opts}" != *vers=4.1* && "${fstab_opts}" != *nfsvers=4.1* ]]; then
+        missing_opt="${missing_opt:+${missing_opt},}vers=4.1"
+      fi
+      if [[ "${fstab_opts}" != *container_file_t* ]]; then
+        missing_opt="${missing_opt:+${missing_opt},}context=...container_file_t..."
+      fi
+      if [[ -n "${missing_opt}" ]]; then
+        fail "Hub NFS /etc/fstab options missing: ${missing_opt} (fstab opts: ${fstab_opts})"
+      else
+        pass "Hub NFS /etc/fstab options include required site tokens"
+      fi
+    else
+      warn "Hub NFS source ${shared_path} not found in /etc/fstab"
     fi
   else
-    fail "Hub NFS mount ${target} lacks read/execute — Hub needs RWX on shared storage"
+    warn "/etc/fstab not readable — cannot verify Hub NFS persistence"
   fi
 
-  # Soft-check inventory mount opts are present when already mounted
-  expected_opts="${mount_opts}"
-  local missing_opt=""
-  local opt
-  IFS=',' read -ra _hub_nfs_opts <<< "${expected_opts}"
-  for opt in "${_hub_nfs_opts[@]}"; do
-    opt="$(echo "${opt}" | tr -d '[:space:]')"
-    [[ -z "${opt}" ]] && continue
-    # Skip nfsvers/vers — validated separately below
-    case "${opt}" in vers=*|nfsvers=*) continue ;; esac
-    case ",${options}," in
-      *",${opt},"*) ;;
-      *) missing_opt="${missing_opt:+${missing_opt},}${opt}" ;;
-    esac
+  # systemd .mount units (system or user)
+  for unit_file in /etc/systemd/system/*.mount "${HOME}/.config/systemd/user/"*.mount; do
+    [[ -f "${unit_file}" ]] || continue
+    if grep -Eq "^What=${shared_path%/}/?$" "${unit_file}" 2>/dev/null \
+      || grep -Fq "What=${shared_path}" "${unit_file}" 2>/dev/null; then
+      persisted=1
+      unit_opts="$(awk -F= '/^Options=/{print $2; exit}' "${unit_file}" 2>/dev/null || true)"
+      pass "Hub NFS systemd mount unit present (${unit_file})"
+      detail "Options=${unit_opts}"
+      missing_opt=""
+      for opt in rw sync hard noatime; do
+        case ",${unit_opts}," in
+          *",${opt},"*) ;;
+          *) missing_opt="${missing_opt:+${missing_opt},}${opt}" ;;
+        esac
+      done
+      if [[ "${unit_opts}" != *vers=4.1* && "${unit_opts}" != *nfsvers=4.1* ]]; then
+        missing_opt="${missing_opt:+${missing_opt},}vers=4.1"
+      fi
+      if [[ "${unit_opts}" != *container_file_t* ]]; then
+        missing_opt="${missing_opt:+${missing_opt},}context=...container_file_t..."
+      fi
+      if [[ -n "${missing_opt}" ]]; then
+        fail "Hub NFS systemd mount options missing: ${missing_opt}"
+      else
+        pass "Hub NFS systemd mount options include required site tokens"
+      fi
+    fi
   done
-  if [[ -n "${missing_opt}" ]]; then
-    warn "Hub NFS mount options missing '${missing_opt}' (active: ${options}; inventory default/expected: ${expected_opts})"
-  else
-    detail "Active mount options: ${options}"
-  fi
 
-  nfs_ver="$(hub_nfs_version_from_mount "${fstype}" "${options}")"
-  if [[ -z "${nfs_ver}" ]]; then
-    warn "Could not determine NFS protocol version for ${target} (fstype=${fstype}, options=${options})"
-  elif [[ "${nfs_ver}" == 4* ]]; then
-    pass "Hub NFS protocol version ${nfs_ver} (NFSv4+)"
-  elif [[ "${nfs_ver}" == 3* || "${nfs_ver}" == "2" ]]; then
-    warn "Hub NFS protocol version ${nfs_ver} — NFSv4+ is recommended for Automation Hub shared storage"
-  else
-    info "Hub NFS protocol version ${nfs_ver}"
+  if [[ "${persisted}" -eq 0 && -n "${mount_line:-}" ]]; then
+    fail "Hub NFS is mounted but not persisted in /etc/fstab or a systemd .mount unit"
+  elif [[ "${persisted}" -eq 0 ]]; then
+    warn "No Hub NFS persistence entry found in /etc/fstab or systemd .mount units"
   fi
 }
 

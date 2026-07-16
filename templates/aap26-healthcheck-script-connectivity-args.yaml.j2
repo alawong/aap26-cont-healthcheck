@@ -1,6 +1,10 @@
 #jinja2: lstrip_blocks: True, trim_blocks: True
+{#- Pass --db-host (implies --external-db) only for external PostgreSQL:
+    [database] empty and a resolved *_pg_host / pg_host. AAP-managed DB keeps
+    hosts in [database] even when *_pg_* vars are also set. -#}
 {%- set args = [] -%}
-{%- if aap_healthcheck_pg_host | default('') | trim | length > 0 -%}
+{%- set db_group_empty = aap_healthcheck_external_database | default((groups['database'] | default([]) | length) == 0) | bool -%}
+{%- if db_group_empty and aap_healthcheck_pg_host | default('') | trim | length > 0 -%}
 {%- set args = args + ['--db-host', aap_healthcheck_pg_host ~ ':' ~ aap_healthcheck_pg_port] -%}
 {%- endif -%}
 {%- if aap_healthcheck_redis_host | default('') | trim | length > 0 -%}

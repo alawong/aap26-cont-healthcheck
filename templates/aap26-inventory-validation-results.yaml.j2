@@ -1,0 +1,246 @@
+---
+# Soft inventory validation results (pass/fail/skip). Does not abort the playbook.
+{% set db_hosts = groups['database'] | default([]) -%}
+{% set redis_hosts = groups['redis'] | default([]) -%}
+{% set hub_hosts = groups['automationhub'] | default([]) -%}
+{% set gw_hosts = groups['automationgateway'] | default([]) -%}
+{% set ctrl_hosts = groups['automationcontroller'] | default([]) -%}
+{% set eda_hosts = (groups['automationeda'] | default([])) + (groups['automationedacontroller'] | default([])) -%}
+{% set redis_mode_val = (redis_mode | default('', true) | string | trim | lower) -%}
+{% set expected_hub_opts = "rw,sync,hard,noatime,vers=4.1,context=\"system_u:object_r:container_file_t:s0\"" -%}
+{% set crt = client_request_timeout | default('', true) -%}
+{% set gmu = gateway_main_url | default('', true) -%}
+{% set hub_opts = hub_shared_data_mount_opts | default('', true) -%}
+{% set hub_path = hub_shared_data_path | default('', true) -%}
+{% set hub_backend = (hub_storage_backend | default('file', true) | string | trim | lower) -%}
+{% set hub_shared_required = ((hub_hosts | length) >= 2) and (hub_backend == 'file') -%}
+{# PostgreSQL inventory vars (AAP installer behaviour):
+   - *_pg_password: always needed for password auth; WARN if missing (may live in
+     a vault file passed via -e @vault.yml and not visible to this soft check).
+   - *_pg_username / *_pg_database / *_pg_host: INFO if unset — prefer explicit
+     values even when they match installer defaults (gateway/awx/pulp/eda, etc.).
+   - postgresql_admin_*: optional for auto-provisioning; WARN if only partially set. #}
+{% set admin_user = (postgresql_admin_username | default(postgres_admin_username | default('', true), true) | string | trim) -%}
+{% set admin_pass = (postgresql_admin_password | default(postgres_admin_password | default('', true), true) | string | trim) -%}
+{% set admin_complete = (admin_user | length > 0) and (admin_pass | length > 0) -%}
+{% set admin_partial = ((admin_user | length > 0) or (admin_pass | length > 0)) and (not admin_complete) -%}
+{% set gw_needed = (gw_hosts | length) > 0 -%}
+{% set ctrl_needed = (ctrl_hosts | length) > 0 -%}
+{% set hub_needed = (hub_hosts | length) > 0 -%}
+{% set eda_needed = (eda_hosts | length) > 0 -%}
+{% set any_component_needed = gw_needed or ctrl_needed or hub_needed or eda_needed -%}
+{% set gw_user = gateway_pg_username | default('', true) | string | trim -%}
+{% set gw_pass = gateway_pg_password | default('', true) | string | trim -%}
+{% set gw_db = gateway_pg_database | default('', true) | string | trim -%}
+{% set gw_host = gateway_pg_host | default('', true) | string | trim -%}
+{% set ctrl_user = controller_pg_username | default('', true) | string | trim -%}
+{% set ctrl_pass = controller_pg_password | default('', true) | string | trim -%}
+{% set ctrl_db = controller_pg_database | default('', true) | string | trim -%}
+{% set ctrl_host = controller_pg_host | default('', true) | string | trim -%}
+{% set hub_user = hub_pg_username | default('', true) | string | trim -%}
+{% set hub_pass = hub_pg_password | default('', true) | string | trim -%}
+{% set hub_db = hub_pg_database | default('', true) | string | trim -%}
+{% set hub_host = hub_pg_host | default('', true) | string | trim -%}
+{% set eda_user = eda_pg_username | default('', true) | string | trim -%}
+{% set eda_pass = eda_pg_password | default('', true) | string | trim -%}
+{% set eda_db = eda_pg_database | default('', true) | string | trim -%}
+{% set eda_host = eda_pg_host | default('', true) | string | trim -%}
+{% set missing_passwords = (
+     ((['gateway_pg_password'] if (gw_needed and gw_pass | length == 0) else [])
+    + (['controller_pg_password'] if (ctrl_needed and ctrl_pass | length == 0) else [])
+    + (['hub_pg_password'] if (hub_needed and hub_pass | length == 0) else [])
+    + (['eda_pg_password'] if (eda_needed and eda_pass | length == 0) else []))
+   ) -%}
+{% set unset_pg_identity = (
+     ((['gateway_pg_username'] if (gw_needed and gw_user | length == 0) else [])
+    + (['gateway_pg_database'] if (gw_needed and gw_db | length == 0) else [])
+    + (['gateway_pg_host'] if (gw_needed and gw_host | length == 0) else [])
+    + (['controller_pg_username'] if (ctrl_needed and ctrl_user | length == 0) else [])
+    + (['controller_pg_database'] if (ctrl_needed and ctrl_db | length == 0) else [])
+    + (['controller_pg_host'] if (ctrl_needed and ctrl_host | length == 0) else [])
+    + (['hub_pg_username'] if (hub_needed and hub_user | length == 0) else [])
+    + (['hub_pg_database'] if (hub_needed and hub_db | length == 0) else [])
+    + (['hub_pg_host'] if (hub_needed and hub_host | length == 0) else [])
+    + (['eda_pg_username'] if (eda_needed and eda_user | length == 0) else [])
+    + (['eda_pg_database'] if (eda_needed and eda_db | length == 0) else [])
+    + (['eda_pg_host'] if (eda_needed and eda_host | length == 0) else []))
+   ) -%}
+{% set admin_missing = (
+     ((['postgresql_admin_username (or postgres_admin_username)'] if admin_user | length == 0 else [])
+    + (['postgresql_admin_password (or postgres_admin_password)'] if admin_pass | length == 0 else []))
+   ) -%}
+results:
+  - name: "[database] group empty"
+{% if (db_hosts | length) == 0 %}
+    status: "pass"
+    expected: "empty"
+    actual: "(empty)"
+    detail: "[database] group is empty"
+{% else %}
+    status: "fail"
+    expected: "empty"
+    actual: "{{ db_hosts | join(', ') }}"
+    detail: "Use pg_host / *_pg_host for external PostgreSQL."
+{% endif %}
+
+{% if redis_mode_val == 'cluster' %}
+  - name: "[redis] group size (redis_mode=cluster)"
+{% if (redis_hosts | length) >= 6 %}
+    status: "pass"
+    expected: ">= 6 hosts"
+    actual: "{{ redis_hosts | length }} ({{ redis_hosts | join(', ') }})"
+    detail: "[redis] has {{ redis_hosts | length }} host(s) for redis_mode=cluster"
+{% else %}
+    status: "fail"
+    expected: ">= 6 hosts"
+    actual: "{{ redis_hosts | length }}{{ (' (' ~ redis_hosts | join(', ') ~ ')') if redis_hosts else ' (empty)' }}"
+    detail: "When redis_mode=cluster, [redis] must contain at least 6 hosts"
+{% endif %}
+{% else %}
+  - name: "[redis] group empty"
+{% if (redis_hosts | length) == 0 %}
+    status: "pass"
+    expected: "empty"
+    actual: "(empty)"
+    detail: "[redis] group is empty (redis_mode={{ redis_mode_val if redis_mode_val else 'unset/standalone' }})"
+{% else %}
+    status: "fail"
+    expected: "empty"
+    actual: "{{ redis_hosts | join(', ') }}"
+    detail: "When redis_mode is not cluster, [redis] must be empty — configure Redis via redis_* / gateway_redis_* variables."
+{% endif %}
+{% endif %}
+
+  - name: "client_request_timeout >= 300"
+{% if crt | string | trim | length == 0 %}
+    status: "fail"
+    expected: ">= 300"
+    actual: "(unset)"
+    detail: "client_request_timeout must be set to at least 300 in inventory"
+{% elif (crt | int) >= 300 %}
+    status: "pass"
+    expected: ">= 300"
+    actual: "{{ crt }}"
+    detail: "client_request_timeout is {{ crt }}"
+{% else %}
+    status: "fail"
+    expected: ">= 300"
+    actual: "{{ crt }}"
+    detail: "client_request_timeout must be set to at least 300 in inventory"
+{% endif %}
+
+  - name: "gateway_main_url set"
+{% if (gmu | string | trim | length) > 0 %}
+    status: "pass"
+    expected: "non-empty URL"
+    actual: "{{ gmu }}"
+    detail: "gateway_main_url is set"
+{% else %}
+    status: "fail"
+    expected: "non-empty URL"
+    actual: "(unset)"
+    detail: "gateway_main_url must be set in inventory"
+{% endif %}
+
+  - name: "PostgreSQL *_pg_password"
+{% if not any_component_needed %}
+    status: "skip"
+    expected: "*_pg_password for each deployed component"
+    actual: "n/a (no gateway/controller/hub/eda hosts)"
+    detail: "Skipped — no AAP component groups with hosts"
+{% elif (missing_passwords | length) == 0 %}
+    status: "pass"
+    expected: "*_pg_password for each deployed component"
+    actual: "set for all deployed components"
+    detail: "Component DB passwords are present (used by services and by admin CREATE USER)"
+{% else %}
+    status: "warn"
+    expected: "*_pg_password for each deployed component"
+    actual: "not visible for: {{ missing_passwords | join(', ') }}"
+    detail: "Passwords are required for install/healthcheck, but may live in a separate vault file (e.g. ansible-playbook -e @vault.yml). Confirm they are supplied at runtime."
+{% endif %}
+
+  - name: "PostgreSQL *_pg_username / *_pg_database / *_pg_host"
+{% if not any_component_needed %}
+    status: "skip"
+    expected: "explicit *_pg_username, *_pg_database, and *_pg_host for each deployed component"
+    actual: "n/a (no gateway/controller/hub/eda hosts)"
+    detail: "Skipped — no AAP component groups with hosts"
+{% elif (unset_pg_identity | length) == 0 %}
+    status: "pass"
+    expected: "explicit *_pg_username, *_pg_database, and *_pg_host for each deployed component"
+    actual: "explicitly set for all deployed components"
+    detail: "Component DB identity and host vars are explicitly defined"
+{% else %}
+    status: "info"
+    expected: "explicit *_pg_username, *_pg_database, and *_pg_host (even when matching installer defaults)"
+    actual: "unset (using defaults / unresolved): {{ unset_pg_identity | join(', ') }}"
+    detail: "Prefer setting these explicitly (defaults: username/database gateway, awx, pulp, eda). Required to match pre-created DBs when postgresql_admin_* is unset."
+{% endif %}
+
+  - name: "PostgreSQL admin credentials"
+{% if admin_complete %}
+    status: "pass"
+    expected: "postgresql_admin_username and postgresql_admin_password (optional)"
+    actual: "both set"
+    detail: "Admin credentials present — installer can CREATE USER/DATABASE using each component's *_pg_password"
+{% elif admin_partial %}
+    status: "warn"
+    expected: "both postgresql_admin_username and postgresql_admin_password when using admin provisioning"
+    actual: "incomplete; missing: {{ admin_missing | join(', ') }}"
+    detail: "Set both admin vars, or omit both. Admin password may also be supplied via -e @vault.yml."
+{% else %}
+    status: "info"
+    expected: "postgresql_admin_username and postgresql_admin_password (optional)"
+    actual: "(unset)"
+    detail: "Admin credentials not set — ensure component DBs/users already exist and match *_pg_username / *_pg_database (or supply admin vars / vault at install time)"
+{% endif %}
+
+{% if hub_shared_required %}
+  - name: "hub_shared_data_path (multi-Hub file backend)"
+{% if (hub_path | string | trim | length) > 0 and (':' in (hub_path | string)) %}
+    status: "pass"
+    expected: "host:dir NFS path"
+    actual: {{ hub_path | to_json }}
+    detail: "hub_shared_data_path is set for multi-Hub with hub_storage_backend=file"
+{% elif (hub_path | string | trim | length) > 0 %}
+    status: "fail"
+    expected: "host:dir NFS path"
+    actual: {{ hub_path | to_json }}
+    detail: "hub_shared_data_path must be host:dir (e.g. nfs.example.com:/exports/hub)"
+{% else %}
+    status: "fail"
+    expected: "host:dir NFS path"
+    actual: "(unset)"
+    detail: "With {{ hub_hosts | length }} automationhub hosts and hub_storage_backend=file, hub_shared_data_path must be set"
+{% endif %}
+
+  - name: "hub_shared_data_mount_opts (multi-Hub file backend)"
+{% if (hub_opts | string | trim | length) == 0 %}
+    status: "info"
+    expected: {{ expected_hub_opts | to_json }}
+    actual: "(unset)"
+    detail: "hub_shared_data_mount_opts is not set — recommended site value is documented above"
+{% elif (hub_opts | string | trim) == expected_hub_opts %}
+    status: "pass"
+    expected: {{ expected_hub_opts | to_json }}
+    actual: {{ hub_opts | to_json }}
+    detail: "hub_shared_data_mount_opts matches recommended site NFS/SELinux options"
+{% else %}
+    status: "fail"
+    expected: {{ expected_hub_opts | to_json }}
+    actual: {{ hub_opts | to_json }}
+    detail: "hub_shared_data_mount_opts must match the recommended site value exactly when set"
+{% endif %}
+{% else %}
+  - name: "hub_shared_data_path (multi-Hub file backend)"
+    status: "skip"
+    expected: "host:dir NFS path"
+    actual: "n/a (hubs={{ hub_hosts | length }}, hub_storage_backend={{ hub_backend }})"
+    detail: "Skipped — required only when automationhub has 2+ hosts and hub_storage_backend=file (default)"
+  - name: "hub_shared_data_mount_opts (multi-Hub file backend)"
+    status: "skip"
+    expected: {{ expected_hub_opts | to_json }}
+    actual: "n/a (hubs={{ hub_hosts | length }}, hub_storage_backend={{ hub_backend }})"
+    detail: "Skipped — required only when automationhub has 2+ hosts and hub_storage_backend=file (default)"
+{% endif %}

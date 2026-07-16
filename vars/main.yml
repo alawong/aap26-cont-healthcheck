@@ -4,7 +4,7 @@ aap_healthcheck_script_src: scripts/aap26-healthcheck.sh
 aap_healthcheck_extra_args: []
 
 aap_healthcheck_inventory_var_pattern: >-
-  (gateway|controller|hub|eda)_pg_|^pg_host$|^pg_port$|postgresql_admin_|^postgres_admin_|^postgresql_port$|^install_pg_port$|^receptor_|redis_|^gateway_redis|^eda_redis|^registry_url$|(gateway|controller|hub|eda)_nginx_|^hub_shared_data_
+  (gateway|controller|hub|eda)_pg_|^pg_host$|^pg_port$|postgresql_admin_|^postgres_admin_|^postgresql_port$|^install_pg_port$|^receptor_|redis_|^gateway_redis|^eda_redis|^registry_url$|(gateway|controller|hub|eda)_nginx_|^hub_shared_data_|^hub_storage_backend$|^client_request_timeout$|^gateway_main_url$
 
 aap_healthcheck_node_type: "{{ group_names | difference(['all']) | first }}"
 
@@ -16,7 +16,9 @@ aap_healthcheck_host_pattern: automationgateway:automationcontroller:automationh
 
 aap_healthcheck_connectivity_timeout: 10
 
-# PostgreSQL endpoint resolved from inventory (no [database] group required).
+# PostgreSQL endpoint for connectivity probes.
+# Prefer [database] when present (AAP-managed). Otherwise resolve from *_pg_host
+# / pg_host (external DB — only then do playbooks pass --db-host / add_host).
 aap_healthcheck_pg_host: >-
   {{ (groups['database'] | default([]) | first)
      | default(gateway_pg_host, true)
@@ -25,6 +27,7 @@ aap_healthcheck_pg_host: >-
      | default(eda_pg_host, true)
      | default(pg_host, true)
      | default('', true) | trim }}
+aap_healthcheck_external_database: "{{ (groups['database'] | default([]) | length) == 0 }}"
 aap_healthcheck_pg_port: >-
   {{ postgresql_port
      | default(gateway_pg_port, true)

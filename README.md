@@ -17,34 +17,42 @@ collections.
 
 ### Ansible collections
 
-| Collection | Version | Notes |
-| ---------- | ------- | ----- |
+
+| Collection        | Version                      | Notes                                                                                                        |
+| ----------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `ansible.builtin` | (included with ansible-core) | All playbook tasks use built-in modules only (`script`, `set_fact`, `wait_for`, `file`, `template`, `fail`). |
-| — | — | **No external collections** (`community.*`, `ansible.posix`, etc.) are required. |
+| —                 | —                            | **No external collections** (`community.`*, `ansible.posix`, etc.) are required.                             |
+
 
 Install **ansible-core 2.14+** on the control node (uses the `ansible.builtin.script`
 module, `from_yaml` filter, and the `now()` template function).
 
 ### Python packages
 
-| Where | Package | Required | Notes |
-| ----- | ------- | -------- | ----- |
-| Control node | `ansible-core` | Yes | Playbook driver; 2.14 or newer. |
-| Control node | `PyYAML` | Yes | Pulled in by ansible-core; used by the `from_yaml` filter when parsing generated YAML snippets. |
-| Control node | `cryptography` | Yes | Pulled in by ansible-core; decrypts the vault-encrypted `aap_api_token`. |
-| Managed nodes | Python 3 | Yes | Required because both playbooks set `gather_facts: true`. |
-| Managed nodes | *(none via pip)* | — | The healthcheck script calls the system `python3` interpreter when present; it uses the standard library only (`json`). No pip packages are installed on nodes by this project. |
+
+| Where         | Package          | Required | Notes                                                                                                                                                                           |
+| ------------- | ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Control node  | `ansible-core`   | Yes      | Playbook driver; 2.14 or newer.                                                                                                                                                 |
+| Control node  | `PyYAML`         | Yes      | Pulled in by ansible-core; used by the `from_yaml` filter when parsing generated YAML snippets.                                                                                 |
+| Control node  | `cryptography`   | Yes      | Pulled in by ansible-core; decrypts the vault-encrypted `aap_api_token`.                                                                                                        |
+| Managed nodes | Python 3         | Yes      | Required because both playbooks set `gather_facts: true`.                                                                                                                       |
+| Managed nodes | *(none via pip)* | —        | The healthcheck script calls the system `python3` interpreter when present; it uses the standard library only (`json`). No pip packages are installed on nodes by this project. |
+
 
 No additional Python packages beyond a normal ansible-core install are needed on
 the control node.
 
 ### System packages
 
+
+
 #### Control node
 
 - A standard Ansible control-node setup (SSH client, etc.) is sufficient. The
-  playbooks copy `scripts/aap26-healthcheck.sh` to each node and run it
-  remotely; no extra RPMs or apt packages are required on the controller itself.
+playbooks copy `scripts/aap26-healthcheck.sh` to each node and run it
+remotely; no extra RPMs or apt packages are required on the controller itself.
+
+
 
 #### Managed nodes (AAP deployment hosts)
 
@@ -57,31 +65,34 @@ up correctly and `systemctl --user` / rootless Podman will misbehave.
 **Required** — the script validates these before any checks run and exits with
 code `1` if any are missing:
 
-| Command / capability | RHEL package (typical) | Notes |
-| -------------------- | ---------------------- | ----- |
-| `bash` 4.4+ | `bash` | RHEL 9/10 ship 5.x. |
-| `ss` | `iproute` (or `iproute2` on non-RHEL) | Port-listener validation. |
-| `curl` | `curl` | API and HTTP probes. |
-| `podman` 4.5+ | `podman` | Container inspection; secret validation uses `podman secret exists`. |
 
-**Optional** — checks degrade gracefully (INFO/WARN) when a tool is missing or
-a permission is insufficient; they do not abort the run:
+| Command / capability | RHEL package (typical)                | Notes                                                                |
+| -------------------- | ------------------------------------- | -------------------------------------------------------------------- |
+| `bash` 4.4+          | `bash`                                | RHEL 9/10 ship 5.x.                                                  |
+| `ss`                 | `iproute` (or `iproute2` on non-RHEL) | Port-listener validation.                                            |
+| `curl`               | `curl`                                | API and HTTP probes.                                                 |
+| `podman` 4.5+        | `podman`                              | Container inspection; secret validation uses `podman secret exists`. |
 
-| Command / capability | RHEL package (typical) | Used for |
-| -------------------- | ---------------------- | -------- |
-| `getenforce`, `sestatus` | `libselinux-utils`, `policycoreutils` | SELinux mode and policy detail. |
-| `container-selinux` | `container-selinux` | Rootless Podman labeling (via `rpm -q`). |
-| `rpm` | `rpm` | RPM-based prerequisite validation on RHEL hosts. |
-| `python3` | `python3` | JSON parsing (gateway routing, controller instances/mesh, Hub Pulp status). |
-| `timeout` | `coreutils` | External DB/Redis TCP reachability probes. |
-| `openssl` | `openssl` | TLS certificate expiry checks. |
-| `free` | `procps-ng` | Memory and swap reporting. |
-| `systemctl`, `loginctl`, `timedatectl`, `journalctl` | `systemd` | User units, linger, NTP, journal access. |
-| `chronyc` | `chrony` | Extra NTP detail when `timedatectl` is unavailable. |
-| `getent` | `glibc-common` / `bind-utils` | Hostname / forward-DNS consistency. |
-| `ausearch` | `audit` | SELinux AVC denial scan (needs audit log read access). |
-| `redis-cli` | `redis` | Redis connectivity beyond TCP when an external Redis host is configured. |
-| `psql` | `postgresql` | External PostgreSQL SQL checks from app nodes, and **required** on external/native database hosts (add_host targets). |
+
+**Optional** — checks degrade gracefully (INFO/WARN) when a tool is missing or a permission is insufficient; they do not abort the run. Note that the rest of the checks on this node will return 'unknown' in the report when the tool is missing.
+
+
+| Command / capability                                 | RHEL package (typical)                | Used for                                                                                                              |
+| ---------------------------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `getenforce`, `sestatus`                             | `libselinux-utils`, `policycoreutils` | SELinux mode and policy detail.                                                                                       |
+| `container-selinux`                                  | `container-selinux`                   | Rootless Podman labeling (via `rpm -q`).                                                                              |
+| `rpm`                                                | `rpm`                                 | RPM-based prerequisite validation on RHEL hosts.                                                                      |
+| `python3`                                            | `python3`                             | JSON parsing (gateway routing, controller instances/mesh, Hub Pulp status).                                           |
+| `timeout`                                            | `coreutils`                           | External DB/Redis TCP reachability probes.                                                                            |
+| `openssl`                                            | `openssl`                             | TLS certificate expiry checks.                                                                                        |
+| `free`                                               | `procps-ng`                           | Memory and swap reporting.                                                                                            |
+| `systemctl`, `loginctl`, `timedatectl`, `journalctl` | `systemd`                             | User units, linger, NTP, journal access.                                                                              |
+| `chronyc`                                            | `chrony`                              | Extra NTP detail when `timedatectl` is unavailable.                                                                   |
+| `getent`                                             | `glibc-common` / `bind-utils`         | Hostname / forward-DNS consistency.                                                                                   |
+| `ausearch`                                           | `audit`                               | SELinux AVC denial scan (needs audit log read access).                                                                |
+| `redis-cli`                                          | `redis`                               | Redis connectivity beyond TCP when an external Redis host is configured.                                              |
+| `psql`                                               | `postgresql`                          | External PostgreSQL SQL checks from app nodes, and **required** on external/native database hosts (add_host targets). |
+
 
 On non-RHEL hosts without `rpm`, the script verifies the required **commands**
 (`ss`, `curl`, and either `podman` or `psql` for external database hosts)
@@ -101,23 +112,28 @@ If your filesystem is mounted `noexec`, run it with `bash aap26-healthcheck.sh .
 ./aap26-healthcheck.sh --nodetype <GROUP|aio> [options]
 ```
 
+
+
 ### Options
 
 
-| Option                     | Description                                                                                                                                                                 |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--nodetype TYPE`          | **Required.** AAP 2.6 installer inventory group name for this host, or `aio` for all-in-one (see below).                                                                    |
-| `--api-host HOST`          | Base host for API probes. Default `https://localhost`.                                                                                                                      |
-| `--token TOKEN`            | Bearer token for authenticated API calls. Visible in `ps`/history — prefer the options below.                                                                               |
-| `--token-file FILE`        | Read the bearer token from the first line of `FILE`.                                                                                                                        |
+| Option                     | Description                                                                                                                                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--nodetype TYPE`          | **Required.** AAP 2.6 installer inventory group name for this host, or `aio` for all-in-one (see below).                                                                                                                             |
+| `--api-host HOST`          | Base host for API probes. Default `https://localhost`.                                                                                                                                                                               |
+| `--token TOKEN`            | Bearer token for authenticated API calls. Visible in `ps`/history — prefer the options below.                                                                                                                                        |
+| `--token-file FILE`        | Read the bearer token from the first line of `FILE`.                                                                                                                                                                                 |
 | `--external-db`            | Database is external/managed (not an AAP Podman postgres). On app nodes: skips `postgresql_admin_password` secret requirement (also auto-detected). On `--nodetype database`: native PostgreSQL via `psql` — Podman is not required. |
-| `--db-host HOST[:PORT]`    | External database host (implies `--external-db`). Enables a TCP reachability test to the DB; port defaults to 5432.                                                         |
-| `--external-redis`         | Redis is external/managed, not a local container. Auto-detected when no local redis container is found.                                                                     |
-| `--redis-host HOST[:PORT]` | External Redis host (implies `--external-redis`). Enables a TCP reachability test to Redis; port defaults to 6379.                                                          |
-| `--log-lines N`            | Lines of container log to scan for errors. Default `200`.                                                                                                                   |
-| `--verbose`, `-v`          | Show extra detail (full container list, log excerpts, denial samples).                                                                                                      |
-| `--no-color`               | Disable colored output (useful for cron/CI logs).                                                                                                                           |
-| `--help`, `-h`             | Show usage.                                                                                                                                                                 |
+| `--db-host HOST[:PORT]`    | External database host (implies `--external-db`). Enables a TCP reachability test to the DB; port defaults to 5432.                                                                                                                  |
+| `--external-redis`         | Redis is external/managed, not a local container. Auto-detected when no local redis container is found.                                                                                                                              |
+| `--redis-host HOST[:PORT]` | External Redis host (implies `--external-redis`). Enables a TCP reachability test to Redis; port defaults to 6379.                                                                                                                   |
+| `--log-lines N`            | Lines of container log to scan for errors. Default `200`.                                                                                                                                                                            |
+| `--verbose`, `-v`          | Show extra detail (full container list, log excerpts, denial samples).                                                                                                                                                               |
+| `--no-color`               | Disable colored output (useful for cron/CI logs).                                                                                                                                                                                    |
+| `--preinstall`             | Pre-install mode: ports must be free; Podman storage must be empty (containers, pods, images, volumes, non-default networks, build cache, machines — same scope as `podman system reset -f`); no secrets; no active AAP user units.  |
+| `--help`, `-h`             | Show usage.                                                                                                                                                                                                                          |
+
+
 
 
 ### Node types
@@ -134,6 +150,8 @@ node, or `aio` when every component is colocated on a single host.
 | `automationeda` / `automationedacontroller` | Event-Driven Ansible                                        |
 | `execution_nodes`                           | Execution node (Receptor)                                   |
 | `aio`                                       | All-in-one / single-node deployment (runs every role check) |
+
+
 
 
 ### Examples
@@ -153,6 +171,8 @@ AAP_TOKEN="$(cat ~/.aap/token)" \
   ./aap26-healthcheck.sh --nodetype automationcontroller --api-host https://aap26m.sudo.net
 ```
 
+
+
 ## Ansible playbook
 
 `aap26-healthcheck.yml` runs the healthcheck across every host in your
@@ -164,19 +184,64 @@ also needs:
 
 - Your AAP 2.6 installer `inventory` file.
 - SSH (or other configured transport) access to each node **as the container
-  install user** — the same user used by the AAP installer.
+install user** — the same user used by the AAP installer.
 - The **Ansible Vault password** used to encrypt `aap_api_token` in the
-  healthcheck playbook (see below).
+healthcheck playbook (see below).
+
+
+
+### Inventory expectations
+
+Both playbooks soft-validate these site inventory rules on `localhost` and write
+`aap26-inventory-validation-report.txt` into the run’s report directory. Inventory
+mismatches are recorded in that report and **do not** abort or fail the playbook
+by themselves (node healthcheck / pre-install FAILs still can).
+
+
+| Check                        | Required value                                                                                                                                            |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[database]` group           | Empty (use `pg_host` / `*_pg_host` for external PostgreSQL)                                                                                               |
+| `[redis]` group              | Empty unless `redis_mode=cluster`, in which case **≥ 6** hosts                                                                                            |
+| `client_request_timeout`     | `>= 300`                                                                                                                                                  |
+| `gateway_main_url`           | Set to a non-empty URL                                                                                                                                    |
+| PostgreSQL `*_pg_password`   | Always expected for each deployed component. Soft check **WARN**s if not visible in inventory (may be supplied via `-e @vault.yml`). |
+| PostgreSQL identity/host     | **INFO** if `*_pg_username`, `*_pg_database`, or `*_pg_host` unset — prefer explicit values even when they match defaults (`gateway` / `awx` / `pulp` / `eda`). |
+| PostgreSQL admin credentials | Optional. **PASS** if both set; **WARN** if only one of username/password; **INFO** if unset (pre-created DB path). |
+| `hub_shared_data_path`       | Required when `[automationhub]` has 2+ hosts **and** `hub_storage_backend` is `file` (default if unset); must be `host:dir`                               |
+| `hub_shared_data_mount_opts` | Same gate: PASS if exactly `rw,sync,hard,noatime,vers=4.1,context="system_u:object_r:container_file_t:s0"`; INFO if unset; FAIL if set to any other value |
+
+
+
+
+### On-node timeout and Hub NFS checks
+
+The healthcheck script also verifies applied configuration:
+
+- `client_request_timeout` **(all node types)** — after install, scans
+`$HOME/aap` for Nginx `proxy_read_timeout` / `uwsgi_read_timeout` and Envoy
+`request_timeout` values derived from inventory `client_request_timeout`
+(site default **300** when unset). PASS when a matching value is found; FAIL
+when timeouts are present but too low; WARN when `$HOME/aap` has no such
+directives (common on nodes without a web frontend).
+- **Hub NFS (Hub only)** — when multi-Hub, `hub_shared_data_path` is set, and
+`hub_storage_backend` is `file` (default if unset; set another backend to skip),
+checks the active NFS mount options and persistence in `/etc/fstab` and/or
+systemd `.mount` units for the site options
+(`rw,sync,hard,noatime,vers=4.1`, SELinux `container_file_t`).
+
+
 
 ### External / managed PostgreSQL
 
-The playbooks do **not** require a `[database]` inventory group when PostgreSQL
-is managed outside AAP. Set the endpoint in inventory variables instead — the
-playbooks resolve the host in this order:
+External PostgreSQL is recognised **only when** `[database]` **is empty**. If
+`[database]` has hosts, the DB is treated as AAP-managed (even when `*_pg_*`
+variables are also set — that is normal for installer inventories).
 
-1. First host in `[database]` when that group exists (AAP-managed local DB)
-2. `gateway_pg_host`, then `controller_pg_host`, `hub_pg_host`, `eda_pg_host`
-3. Global `pg_host`
+When `[database]` is empty, set the endpoint via inventory variables — resolved
+in this order:
+
+1. `gateway_pg_host`, then `controller_pg_host`, `hub_pg_host`, `eda_pg_host`
+2. Global `pg_host`
 
 Port resolution uses `postgresql_port`, then `gateway_pg_port`,
 `controller_pg_port`, `hub_pg_port`, `eda_pg_port`, `pg_port`, or
@@ -184,36 +249,48 @@ Port resolution uses `postgresql_port`, then `gateway_pg_port`,
 checks (`--db-host HOST:PORT`) and for native `psql` checks on external
 database hosts (SSH/`add_host` plays pass `--db-host 127.0.0.1:<resolved-port>`).
 
-When a host is resolved, the playbooks pass `--db-host HOST:PORT` to the
-healthcheck script (which implies external-DB mode) and add a TCP connectivity
-check from each application node. The `*_pg_*` credentials and related inventory
-variables are still exported to the script environment automatically.
+Only in that empty-`[database]` case do the playbooks pass `--db-host HOST:PORT`
+to the healthcheck script (which implies external-DB mode), register the host
+with `add_host`, and add a TCP connectivity check from each application node.
+The `*_pg_*` credentials and related inventory variables are still exported to
+the script environment automatically.
 
 When `[database]` is empty but PostgreSQL hostnames are set in inventory
 (`pg_host`, `gateway_pg_host`, `controller_pg_host`, `hub_pg_host`,
 `eda_pg_host`), the playbooks register those hosts with
 `ansible.builtin.add_host` and run database checks over **SSH** on the
-PostgreSQL server itself with **`--external-db`** (native PostgreSQL via
+PostgreSQL server itself with `--external-db` (native PostgreSQL via
 `psql` — Podman is not required or expected):
 
-- **`aap26-healthcheck.yml`** — `--nodetype database --external-db` (post-install
-  checks: server settings, all component databases, connection limits,
-  replication, disk, **hstore** in `hub_pg_database`)
-- **`aap26-preinstall.yml`** — `--preinstall --nodetype database --external-db`
-  (host readiness, PostgreSQL listening, and the same database validation
-  checks before install)
+- `aap26-healthcheck.yml` — `--nodetype database --external-db` (post-install
+checks: server settings, all component databases, connection limits,
+replication, disk, **hstore** in the PAH database (`hub_pg_database`,
+default `pulp`), and — when `postgres_admin_*` / `postgresql_admin_*` are
+not set — database owner and ALL privileges per component DB)
+- `aap26-preinstall.yml` — `--preinstall --nodetype database --external-db`
+(host readiness, PostgreSQL listening, and the same database validation
+checks before install)
+
+On application nodes, `--preinstall` also requires a clean Podman storage state
+for the install user: no containers, pods, images, volumes, non-default
+networks, build cache, or machines (everything `podman system reset -f`
+removes), plus no leftover podman secrets. Failures suggest running
+`podman system reset -f` (and `podman secret rm -a` if secrets remain).
 
 Requirements for add_host database checks:
 
 - The `pg_host` / `*_pg_host` value must be an **SSH-reachable server** (not a
-  managed cloud endpoint such as RDS with no shell access).
+managed cloud endpoint such as RDS with no shell access).
 - SSH uses `ansible_user` and `ansible_ssh_private_key_file` from `[all:vars]`
-  (override with `aap_healthcheck_database_ssh_*` in `vars/main.yml` if needed).
-- The target host needs **`psql`** on PATH (install the `postgresql` client
-  package). Podman is **not** required for these hosts.
+(override with `aap_healthcheck_database_ssh_*` in `vars/main.yml` if needed).
+- The target host needs `psql` on PATH (install the `postgresql` client
+package). Podman is **not** required for these hosts.
 - Provide `postgresql_admin_*` or `postgres_admin_*` credentials in inventory for
-  server-level checks, and `hub_pg_database` / `hub_pg_*` for Hub hstore
-  validation.
+server-level checks. Hub hstore is checked in `hub_pg_database` when set,
+otherwise the PAH default database name `pulp` (also overridable via
+`hub_pg_username` / `hub_pg_password`).
+
+
 
 ### API token (Ansible Vault)
 
@@ -261,6 +338,8 @@ without changing the playbook.
 | `aap_aio_deployment` | `true` for an all-in-one deployment; `false` for enterprise / multi-node. |
 
 
+
+
 ### Optional extra-vars
 
 
@@ -268,6 +347,8 @@ without changing the playbook.
 | ---------------------------- | -------------------------------------------------------------- |
 | `aap_healthcheck_extra_args` | Extra arguments forwarded to the script, e.g. `["--verbose"]`. |
 | `aap_api_token`              | Override the vault-encrypted token from the playbook.          |
+
+
 
 
 ### Examples
@@ -297,6 +378,8 @@ ansible-playbook -i inventory aap26-healthcheck.yml \
   --ask-vault-pass
 ```
 
+
+
 ### How it works
 
 - **Enterprise** (`aap_aio_deployment=false`): each host is checked with
@@ -310,6 +393,8 @@ every node is checked before the playbook exits.
 - A timestamped report is written to
 `reports/aap26-healthcheck-report-<timestamp>.txt`. The playbook fails at the
 end if any node reported failures — review the report file for details.
+
+
 
 ## Authentication
 
@@ -330,6 +415,8 @@ FAIL.
 
 ## What it checks
 
+
+
 ### Common checks (every node type)
 
 - **Preflight** — Podman present and reachable, rootless flag, running user,
@@ -339,6 +426,9 @@ name, IP address, or `localhost`* when neither static nor `hostname -f` is an
 FQDN). When `hostnamectl --static` is short but `hostname -f` resolves to a
 valid FQDN (common on cloud images), the resolvable FQDN is used for pass/fail.
 Forward resolution is checked best-effort via `getent`.
+- **Install user home** — expects the install user's home directory under
+`/opt/AAP` (for example `/opt/AAP` or `/opt/AAP/<user>`). Skipped on external
+native database hosts.
 - **Time synchronization** — clock skew silently breaks TLS validation, OAuth
 tokens, and the receptor mesh, so a node that isn't NTP-synced is flagged
 (via `timedatectl`/`chronyc`).
@@ -360,6 +450,8 @@ error signatures (`error`, `critical`, `traceback`, `InvalidToken`, etc.).
 - **Network listeners** — validates the ports this node should be listening on
 (see below).
 
+
+
 ### Role-specific checks
 
 In addition to the per-role container/API checks, each node validates its TLS
@@ -380,8 +472,9 @@ Receptor container.
 - **hub** — Pulp api/content/worker containers; the unauthenticated Pulp status
 endpoint (parsed for DB-connected + online worker count); Redis; PostgreSQL.
 When inventory has more than one host in `automationhub` **and**
-`hub_shared_data_path` is set, also verifies the NFS share is mounted and
-reports the NFS protocol version (NFSv4+ preferred; NFSv3 warns).
+`hub_shared_data_path` is set, also verifies the NFS share is mounted (active
+options + `/etc/fstab`/systemd `.mount` persistence) for site
+`hub_shared_data_mount_opts` (`vers=4.1`, `container_file_t`, etc.).
 - **eda** — EDA api/worker containers; the EDA API; Redis; PostgreSQL.
 - **execution** — Receptor container; a receptor-log scan for mesh dialing/TLS
 failures; execution environment images present; and a warning if control-plane
@@ -452,6 +545,8 @@ local and external modes.
 ./aap26-healthcheck.sh --nodetype aio --db-host db.example.com --redis-host 10.0.0.30:6379
 ```
 
+
+
 ## Network listener validation
 
 Derived from the AAP 2.6 "Network ports and protocols" table. Only the
@@ -483,12 +578,14 @@ local, so split / external-DB topologies don't produce false failures:
 - **Redis cluster bus 16379** — informational; only present on a clustered
 (multi-node HA) Redis
 
+
+
 ## Output and exit codes
 
 Every check prints one of:
 
 - `PASS` — healthy
-- `WARN` — worth investigating, not necessarily broken
+- `WARN` — worth investigating, but not necessarily broken
 - `FAIL` — a problem that is blocking AAP from fully functioning
 - `INFO` — context, or a check that was skipped (e.g. no permission)
 
@@ -509,9 +606,11 @@ This makes it safe to drop into cron, a systemd timer, or a monitoring wrapper:
   echo "AAP health check FAILED on $(hostname)" | mail -s "AAP health" ops@example.com
 ```
 
+
+
 ## Troubleshooting the checks themselves
 
-- **"`systemctl --user` may misbehave" / no failed-unit data** — you're not in a
+- **"**`systemctl --user` **may misbehave" / no failed-unit data** — you're not in a
 proper login session. Re-enter as the install user with `su - <user>` or
 `machinectl shell <user>@`.
 - **SELinux denial scan skipped** — the rootless install user usually can't read
@@ -522,6 +621,8 @@ pod-internally rather than publishing to the host. The dedicated PostgreSQL
 (`pg_isready`) and Redis presence checks are the authoritative health signals.
 - **"no X container matched"** — container naming differs from the patterns;
 tighten the regex in `find_container` / `find_containers`.
+
+
 
 ## Customizing
 

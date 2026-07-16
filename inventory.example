@@ -34,6 +34,10 @@ db.example.com
 # controller_pg_host=rds.example.com
 # hub_pg_host=rds.example.com
 # eda_pg_host=rds.example.com
+# # PAH DB name defaults to pulp; set only if customized:
+# # hub_pg_database=pulp
+# # hub_pg_username=pulp
+# # hub_pg_password=secret
 
 [all:vars]
 ansible_user=awx # user that was used to install AAP
