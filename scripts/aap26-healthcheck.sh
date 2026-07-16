@@ -48,6 +48,7 @@ TOKEN_SOURCE=""
 EXTERNAL_DB=0      # set by --external-db; auto-detected otherwise
 DB_HOST=""         # external DB host (optional), enables a reachability test
 DB_PORT="5432"
+DB_PORT_FROM_CLI=0 # 1 when --db-host HOST:PORT supplied an explicit port
 DB_EXTERNAL=0      # resolved at runtime (flag OR no local postgres container)
 PG_DATABASE=""     # component database (e.g. gateway_pg_database)
 PG_USERNAME=""     # component DB user (e.g. gateway_pg_username)
@@ -114,9 +115,11 @@ Options:
                         in the process list / shell history; prefer the methods
                         below for anything sensitive.
   --token-file FILE   Read the bearer token from FILE (first line).
-  --external-db       Database is external/managed (not a local container).
-                        Skips the postgresql_admin_password secret requirement.
-                        Auto-detected when no local postgres container is found.
+  --external-db       Database is external/managed (not an AAP Podman container).
+                        On app nodes: skips the postgresql_admin_password secret
+                        requirement (also auto-detected when no local postgres
+                        container is found). On --nodetype database: treat the
+                        host as native PostgreSQL — require psql, skip Podman.
   --db-host HOST[:PORT]
                       External database host (implies --external-db). Enables a
                         TCP reachability test to the DB (default port 5432).
@@ -244,7 +247,11 @@ fi
 if [[ -n "${DB_HOST}" && "${DB_HOST}" == *:* && "${DB_HOST}" != *:*:* ]]; then
   DB_PORT="${DB_HOST##*:}"
   DB_HOST="${DB_HOST%:*}"
-  [[ "${DB_PORT}" =~ ^[0-9]+$ ]] || DB_PORT="5432"
+  if [[ "${DB_PORT}" =~ ^[0-9]+$ ]]; then
+    DB_PORT_FROM_CLI=1
+  else
+    DB_PORT="5432"
+  fi
 fi
 
 # Split --redis-host HOST[:PORT] into host + port (default 6379).
@@ -276,9 +283,27 @@ pg_inventory_prefix() {
   esac
 }
 
+# Resolve PostgreSQL admin credentials from installer inventory (supports both
+# postgresql_admin_* and postgres_admin_* variable names). Defined early because
+# pg_load_from_inventory_env calls these when --nodetype database.
+pg_admin_username() {
+  printf '%s' "${postgresql_admin_username:-${postgres_admin_username:-}}"
+}
+
+pg_admin_password() {
+  printf '%s' "${postgresql_admin_password:-${postgres_admin_password:-}}"
+}
+
 pg_load_global_pg_port() {
+  pg_resolve_port
+}
+
+# Resolve DB_PORT from installer inventory. Precedence matches vars/main.yml
+# aap_healthcheck_pg_port (CLI --db-host HOST:PORT wins when set).
+pg_resolve_port() {
+  [[ "${DB_PORT_FROM_CLI}" -eq 1 ]] && return 0
   local g val
-  for g in pg_port install_pg_port postgresql_port; do
+  for g in postgresql_port gateway_pg_port controller_pg_port hub_pg_port eda_pg_port pg_port install_pg_port; do
     val="${!g:-}"
     if [[ "${val}" =~ ^[0-9]+$ ]]; then
       DB_PORT="${val}"
@@ -328,7 +353,8 @@ pg_load_from_inventory_env() {
           fi
           ;;
         pg_port)
-          [[ "${val}" =~ ^[0-9]+$ ]] && DB_PORT="${val}"
+          # Defer to pg_resolve_port so CLI --db-host HOST:PORT and
+          # postgresql_port / *_pg_port precedence stay consistent.
           ;;
         pg_database) [[ -z "${PG_DATABASE}" ]] && PG_DATABASE="${val}" ;;
         pg_username) [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="${val}" ;;
@@ -337,14 +363,11 @@ pg_load_from_inventory_env() {
     done
   elif [[ "${NODETYPE}" == "database" ]]; then
     for p in gateway controller hub eda; do
-      for base in pg_port pg_database pg_username pg_password; do
+      for base in pg_database pg_username pg_password; do
         varname="${p}_${base}"
         val="${!varname:-}"
         [[ -z "${val}" ]] && continue
         case "${base}" in
-          pg_port)
-            [[ "${val}" =~ ^[0-9]+$ ]] && DB_PORT="${val}"
-            ;;
           pg_database) [[ -z "${PG_DATABASE}" ]] && PG_DATABASE="${val}" ;;
           pg_username) [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="${val}" ;;
           pg_password) [[ -z "${PG_PASSWORD}" ]] && PG_PASSWORD="${val}" ;;
@@ -353,7 +376,7 @@ pg_load_from_inventory_env() {
     done
     [[ -z "${PG_USERNAME}" && -n "$(pg_admin_username)" ]] && PG_USERNAME="$(pg_admin_username)"
     [[ -z "${PG_PASSWORD}" && -n "$(pg_admin_password)" ]] && PG_PASSWORD="$(pg_admin_password)"
-    pg_load_global_pg_port
+    pg_resolve_port
     return 0
   elif [[ "${NODETYPE}" == "aio" ]]; then
     for p in gateway controller hub eda; do
@@ -366,7 +389,7 @@ pg_load_from_inventory_env() {
             [[ -z "${DB_HOST}" ]] && DB_HOST="${val}" && EXTERNAL_DB=1
             ;;
           pg_port)
-            [[ "${val}" =~ ^[0-9]+$ ]] && DB_PORT="${val}"
+            # Defer to pg_resolve_port for consistent precedence across components.
             ;;
           pg_database) [[ -z "${PG_DATABASE}" ]] && PG_DATABASE="${val}" ;;
           pg_username) [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="${val}" ;;
@@ -376,7 +399,7 @@ pg_load_from_inventory_env() {
     done
   fi
 
-  pg_load_global_pg_port
+  pg_resolve_port
   pg_resolve_inventory_db_host
 }
 
@@ -464,9 +487,7 @@ ports_load_from_inventory_env() {
   HUB_NGINX_HTTP_PORT="${hub_nginx_http_port:-8081}"
   EDA_NGINX_HTTPS_PORT="${eda_nginx_https_port:-8445}"
   EDA_NGINX_HTTP_PORT="${eda_nginx_http_port:-8082}"
-  for val in "${gateway_pg_port:-}" "${controller_pg_port:-}" "${hub_pg_port:-}" "${eda_pg_port:-}" "${pg_port:-}"; do
-    [[ "${val}" =~ ^[0-9]+$ ]] && DB_PORT="${val}" && break
-  done
+  pg_resolve_port
   for val in "${gateway_redis_port:-}" "${eda_redis_port:-}" "${redis_port:-}"; do
     [[ "${val}" =~ ^[0-9]+$ ]] && REDIS_PORT="${val}" && break
   done
@@ -521,13 +542,21 @@ detail()  { [[ "${VERBOSE}" -eq 1 ]] && printf '         %s\n' "$1"; return 0; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# True when this is an external/native PostgreSQL host (not AAP-managed Podman DB).
+# Set by --external-db with --nodetype database (playbooks use this for add_host targets).
+is_external_database_host() {
+  [[ "${NODETYPE}" == "database" && "${EXTERNAL_DB}" -eq 1 ]]
+}
+
 # Match a single running container name by extended-regex pattern.
 find_container() {
+  have podman || return 0
   podman ps --format '{{.Names}}' 2>/dev/null | grep -E "$1" | head -n1
 }
 
 # Match all running container names by pattern.
 find_containers() {
+  have podman || return 0
   podman ps --format '{{.Names}}' 2>/dev/null | grep -E "$1"
 }
 
@@ -550,11 +579,22 @@ http_code() {
 check_prerequisites() {
   section "Prerequisites"
 
+  local -a required_cmds=(ss curl)
+  local -a required_pkgs=(curl)
+  if is_external_database_host; then
+    required_cmds+=(psql)
+    required_pkgs+=(postgresql)
+    info "External/native database host — requiring psql (not Podman)"
+  else
+    required_cmds+=(podman)
+    required_pkgs+=(podman)
+  fi
+
   # Non-RPM host (or rpm not on PATH): fall back to verifying the commands.
   if ! have rpm; then
     warn "rpm unavailable — verifying required commands directly instead of RPMs"
     local missing=0 cmd
-    for cmd in ss curl podman; do
+    for cmd in "${required_cmds[@]}"; do
       if have "${cmd}"; then pass "Command present: ${cmd}"
       else fail "Required command missing: ${cmd}"; missing=$((missing+1)); fi
     done
@@ -577,9 +617,12 @@ check_prerequisites() {
   fi
 
   local pkg
-  for pkg in curl podman; do
+  for pkg in "${required_pkgs[@]}"; do
     if rpm -q "${pkg}" >/dev/null 2>&1; then
       pass "RPM installed: $(rpm -q "${pkg}" 2>/dev/null | head -n1)"
+    elif [[ "${pkg}" == "postgresql" ]] && have psql; then
+      # Client-only packages vary (postgresql, postgresql15, etc.); accept psql on PATH.
+      pass "Command present: psql ($(command -v psql))"
     else
       fail "Required RPM not installed: ${pkg}"; missing=$((missing+1))
     fi
@@ -594,6 +637,23 @@ check_prerequisites() {
 # ----------------------------- preflight -----------------------------------
 preflight() {
   section "Preflight"
+
+  if is_external_database_host; then
+    if ! have psql; then
+      fail "psql not found in PATH — required for native/external database checks."
+      summary; exit 1
+    fi
+    local psql_v
+    psql_v="$(psql --version 2>/dev/null | head -n1 || echo 'psql')"
+    pass "psql present (${psql_v})"
+    info "External/native database host — skipping Podman preflight"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      info "Running as root on external database host"
+    else
+      pass "Running as non-root user '$(id -un)'"
+    fi
+    return
+  fi
 
   if ! have podman; then
     fail "podman not found in PATH — cannot inspect containerized AAP."
@@ -680,28 +740,30 @@ check_selinux() {
   fi
 
   # container-selinux policy module — required for correct rootless labeling.
-  if have rpm; then
-    if rpm -q container-selinux >/dev/null 2>&1; then
-      pass "container-selinux installed ($(rpm -q --qf '%{VERSION}-%{RELEASE}' container-selinux 2>/dev/null))"
-    else
-      fail "container-selinux not installed — Podman cannot apply container_t / volume labels correctly"
-    fi
-  fi
-
-  # Confinement actually applied: sample a running container's process label.
-  if [[ "${PREINSTALL}" -eq 0 && "${mode}" != "Disabled" ]]; then
-    local sample plabel
-    sample="$(podman ps --format '{{.Names}}' 2>/dev/null | grep -viE 'receptor' | head -n1)"
-    if [[ -n "${sample}" ]]; then
-      plabel="$(podman inspect --format '{{.ProcessLabel}}' "${sample}" 2>/dev/null)"
-      if echo "${plabel}" | grep -q 'container_t'; then
-        pass "Containers confined (sample '${sample}': type $(echo "${plabel}" | cut -d: -f3))"
-      elif echo "${plabel}" | grep -qiE 'spc_t|unconfined'; then
-        warn "Container '${sample}' label '${plabel}' is privileged/unconfined — verify this is intended"
-      elif [[ -z "${plabel}" ]]; then
-        warn "Container '${sample}' has no SELinux process label — labeling may be disabled"
+  if ! is_external_database_host; then
+    if have rpm; then
+      if rpm -q container-selinux >/dev/null 2>&1; then
+        pass "container-selinux installed ($(rpm -q --qf '%{VERSION}-%{RELEASE}' container-selinux 2>/dev/null))"
       else
-        info "Container '${sample}' process label: ${plabel}"
+        fail "container-selinux not installed — Podman cannot apply container_t / volume labels correctly"
+      fi
+    fi
+
+    # Confinement actually applied: sample a running container's process label.
+    if [[ "${PREINSTALL}" -eq 0 && "${mode}" != "Disabled" ]]; then
+      local sample plabel
+      sample="$(podman ps --format '{{.Names}}' 2>/dev/null | grep -viE 'receptor' | head -n1)"
+      if [[ -n "${sample}" ]]; then
+        plabel="$(podman inspect --format '{{.ProcessLabel}}' "${sample}" 2>/dev/null)"
+        if echo "${plabel}" | grep -q 'container_t'; then
+          pass "Containers confined (sample '${sample}': type $(echo "${plabel}" | cut -d: -f3))"
+        elif echo "${plabel}" | grep -qiE 'spc_t|unconfined'; then
+          warn "Container '${sample}' label '${plabel}' is privileged/unconfined — verify this is intended"
+        elif [[ -z "${plabel}" ]]; then
+          warn "Container '${sample}' has no SELinux process label — labeling may be disabled"
+        else
+          info "Container '${sample}' process label: ${plabel}"
+        fi
       fi
     fi
   fi
@@ -893,21 +955,29 @@ collect_host_profile() {
     [[ -n "${pol}" ]] && HOST_PROFILE_SELINUX_POLICY="${pol}"
   fi
 
-  HOST_PROFILE_PODMAN_VERSION="$(podman version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)"
-  HOST_PROFILE_PODMAN_ROOTLESS="$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || echo unknown)"
+  HOST_PROFILE_PODMAN_VERSION="n/a"
+  HOST_PROFILE_PODMAN_ROOTLESS="n/a"
+  if ! is_external_database_host && have podman; then
+    HOST_PROFILE_PODMAN_VERSION="$(podman version --format '{{.Client.Version}}' 2>/dev/null || echo unknown)"
+    HOST_PROFILE_PODMAN_ROOTLESS="$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null || echo unknown)"
+  fi
   HOST_PROFILE_INSTALL_USER="${u}"
 
-  if grep -qE "^(${u}|${uid}):" /etc/subuid 2>/dev/null \
+  if is_external_database_host; then
+    HOST_PROFILE_SUBUID_CONFIGURED="n/a"
+  elif grep -qE "^(${u}|${uid}):" /etc/subuid 2>/dev/null \
      && grep -qE "^(${u}|${uid}):" /etc/subgid 2>/dev/null; then
     HOST_PROFILE_SUBUID_CONFIGURED="yes"
   else
     HOST_PROFILE_SUBUID_CONFIGURED="no"
   fi
 
-  HOST_PROFILE_LINGER_ENABLED="unknown"
-  if have loginctl; then
+  HOST_PROFILE_LINGER_ENABLED="n/a"
+  if ! is_external_database_host && have loginctl; then
     linger="$(loginctl show-user "${u}" -p Linger --value 2>/dev/null || true)"
     [[ -n "${linger}" ]] && HOST_PROFILE_LINGER_ENABLED="${linger}"
+  elif ! is_external_database_host; then
+    HOST_PROFILE_LINGER_ENABLED="unknown"
   fi
 
   HOST_PROFILE_FS_TYPE_ROOT="unknown"
@@ -930,6 +1000,8 @@ collect_host_profile() {
 
   if have rpm && rpm -q container-selinux >/dev/null 2>&1; then
     HOST_PROFILE_CONTAINER_SELINUX="$(rpm -q --qf '%{VERSION}-%{RELEASE}' container-selinux 2>/dev/null || echo installed)"
+  elif is_external_database_host; then
+    HOST_PROFILE_CONTAINER_SELINUX="n/a"
   else
     HOST_PROFILE_CONTAINER_SELINUX="not_installed"
   fi
@@ -995,6 +1067,16 @@ emit_host_profile_json() {
 check_preinstall_state() {
   section "Install readiness"
 
+  if is_external_database_host; then
+    info "External/native database host — skipping Podman/quadlet pre-install state checks"
+    if have psql; then
+      pass "psql available for native PostgreSQL checks"
+    else
+      fail "psql not found — required to validate native PostgreSQL before AAP install"
+    fi
+    return
+  fi
+
   local u linger units secrets leftover names running
 
   u="$(id -un)"
@@ -1055,7 +1137,11 @@ check_preinstall_state() {
 common_checks() {
   check_hostname
   check_time_sync
-  check_subid
+  if is_external_database_host; then
+    info "External/native database host — skipping rootless subuid/subgid checks"
+  else
+    check_subid
+  fi
 
   section "System resources"
 
@@ -1077,7 +1163,10 @@ common_checks() {
   fi
 
   # Disk space on key paths. Podman graphroot is where images/containers live.
-  local graphroot; graphroot="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
+  local graphroot=""
+  if ! is_external_database_host && have podman; then
+    graphroot="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
+  fi
   local paths=(/ /var "${HOME}")
   [[ -n "${graphroot}" ]] && paths+=("${graphroot}")
   local seen=""
@@ -1097,6 +1186,8 @@ common_checks() {
 
   if [[ "${PREINSTALL}" -eq 1 ]]; then
     check_preinstall_state
+  elif is_external_database_host; then
+    info "External/native database host — skipping Podman container, secret, and AAP unit checks"
   else
     section "Systemd user units (AAP quadlets)"
     if have systemctl; then
@@ -1363,16 +1454,6 @@ check_redis_node() {
   fi
 }
 
-# Resolve PostgreSQL admin credentials from installer inventory (supports both
-# postgresql_admin_* and postgres_admin_* variable names).
-pg_admin_username() {
-  printf '%s' "${postgresql_admin_username:-${postgres_admin_username:-}}"
-}
-
-pg_admin_password() {
-  printf '%s' "${postgresql_admin_password:-${postgres_admin_password:-}}"
-}
-
 # External/managed databases configured with admin credentials are provisioned
 # by the installer — skip settings, hstore, and owner validation in that case.
 pg_skip_provisioned_db_checks() {
@@ -1395,7 +1476,7 @@ pg_maybe_check_version() {
 pg_maybe_check_all_aap_databases() {
   [[ "${AAP_ALL_DBS_CHECKED}" -eq 1 ]] && return 0
   pg_should_check_all_databases || return 0
-  [[ "${PG_EXEC_MODE}" != "host" && "${PG_EXEC_MODE}" != "container" ]] && return 0
+  [[ "${PG_EXEC_MODE}" != "host" && "${PG_EXEC_MODE}" != "container" && "${PG_EXEC_MODE}" != "local" ]] && return 0
 
   section "PostgreSQL AAP component databases"
   pg_check_all_aap_databases
@@ -1448,11 +1529,21 @@ pg_init_context() {
   PG_CONTAINER="$(find_container 'postgres')"
 
   if [[ "${NODETYPE}" == "database" ]]; then
-    pg_load_global_pg_port
+    pg_resolve_port
     PG_USERNAME="$(pg_admin_username)"
     [[ -z "${PG_USERNAME}" ]] && PG_USERNAME="postgres"
     [[ -z "${PG_PASSWORD}" ]] && PG_PASSWORD="$(pg_admin_password)"
     PG_DATABASE="postgres"
+    # External/native DB hosts (no AAP Podman postgres) always use local psql.
+    if is_external_database_host; then
+      if ! have psql; then
+        fail "psql not found — required for native/external database host checks"
+        return 1
+      fi
+      PG_EXEC_MODE="local"
+      info "PostgreSQL mode: native/external server (psql on localhost:${DB_PORT})"
+      return 0
+    fi
     if [[ -n "${PG_CONTAINER}" ]]; then
       PG_EXEC_MODE="container"
       info "PostgreSQL mode: dedicated database host (${PG_CONTAINER})"
@@ -1865,7 +1956,7 @@ pg_check_server_settings() {
   done
 
   # ICU support is required for external databases (Red Hat PostgreSQL requirements).
-  if [[ "${PG_EXEC_MODE}" == "host" || "${DB_EXTERNAL}" -eq 1 ]]; then
+  if [[ "${PG_EXEC_MODE}" == "host" || "${DB_EXTERNAL}" -eq 1 ]] || is_external_database_host; then
     local icu_count
     icu_count="$(pg_run_sql "SELECT count(*) FROM pg_collation WHERE collprovider = 'i' AND collname ILIKE '%icu' LIMIT 5;" postgres postgres 2>/dev/null)"
     if [[ "${icu_count}" =~ ^[0-9]+$ && "${icu_count}" -gt 0 ]]; then
@@ -2124,18 +2215,26 @@ check_database_placement() {
 check_database() {
   section "Dedicated database host role checks"
 
-  local pg; pg="$(find_container 'postgres')"
-  if [[ -n "${pg}" ]]; then
-    pass "PostgreSQL container present (${pg})"
-    check_database_placement
-  elif have psql; then
-    info "No PostgreSQL container — checking native/local PostgreSQL service"
-    if podman info >/dev/null 2>&1; then
-      check_database_placement
+  if is_external_database_host; then
+    if ! have psql; then
+      fail "psql not found — required for native/external database host checks"
+      return
     fi
+    info "External/native PostgreSQL host — using psql (no Podman)"
   else
-    fail "No PostgreSQL container or psql client found on database host"
-    return
+    local pg; pg="$(find_container 'postgres')"
+    if [[ -n "${pg}" ]]; then
+      pass "PostgreSQL container present (${pg})"
+      check_database_placement
+    elif have psql; then
+      info "No PostgreSQL container — checking native/local PostgreSQL service"
+      if have podman && podman info >/dev/null 2>&1; then
+        check_database_placement
+      fi
+    else
+      fail "No PostgreSQL container or psql client found on database host"
+      return
+    fi
   fi
 
   if ! pg_init_context; then
@@ -2150,7 +2249,9 @@ check_database() {
     info "PostgreSQL admin credentials supplied — skipping server settings, hstore, and database owner checks"
   else
     pg_check_server_settings
-    pg_check_hstore_extension
+    if pg_should_check_hstore; then
+      pg_check_hstore_extension
+    fi
   fi
   pg_check_connection_limits
   pg_check_replication
@@ -2561,7 +2662,11 @@ check_port_free() {
 }
 
 check_ports_preinstall() {
-  subsection "Required ports (must be free):"
+  if is_external_database_host; then
+    subsection "PostgreSQL listener (external/native database):"
+  else
+    subsection "Required ports (must be free):"
+  fi
 
   case "${NODETYPE}" in
     automationgateway)        check_port_free fail "${GATEWAY_EXTERNAL_HTTPS_PORT}" "${GATEWAY_NGINX_HTTPS_PORT}" ;;
@@ -2575,7 +2680,13 @@ check_ports_preinstall() {
     execution_nodes|hop_nodes)
       check_port_free fail "${RECEPTOR_PORT}" ;;
     database)
-      check_port_free fail "${DB_PORT}" ;;
+      if is_external_database_host; then
+        # External/native PostgreSQL must already be listening before AAP install.
+        check_database_listener_port
+      else
+        check_port_free fail "${DB_PORT}"
+      fi
+      ;;
     redis)
       check_port_free fail "${REDIS_PORT}"
       [[ "${REDIS_MODE:-}" == "cluster" ]] && check_port_free fail 16379
@@ -2604,15 +2715,18 @@ check_infra_port() {
 
 # Dedicated database hosts: host listener when published; warn (not fail) when
 # PostgreSQL runs in a rootless container that binds pod-internally only.
+# External/native hosts require a host listener or pg_isready on localhost.
 check_database_listener_port() {
-  local pg; pg="$(find_container 'postgres')"
   if port_listening "${DB_PORT}"; then
     pass "Listening on ${DB_PORT}/tcp (PostgreSQL)"
     return
   fi
-  if [[ -n "${pg}" ]]; then
-    warn "PostgreSQL container present (${pg}) but ${DB_PORT}/tcp not host-listening (may bind pod-internally)"
-    return
+  if ! is_external_database_host; then
+    local pg; pg="$(find_container 'postgres')"
+    if [[ -n "${pg}" ]]; then
+      warn "PostgreSQL container present (${pg}) but ${DB_PORT}/tcp not host-listening (may bind pod-internally)"
+      return
+    fi
   fi
   if have pg_isready && pg_isready -q -h localhost -p "${DB_PORT}" 2>/dev/null; then
     pass "PostgreSQL accepting connections on localhost:${DB_PORT} (pg_isready)"
@@ -2812,6 +2926,163 @@ check_controller() {
 }
 
 # ------------------------------ node: hub ----------------------------------
+# Shared NFS storage is required for multi-instance Hub with a file backend.
+# Only run when inventory has 2+ automationhub hosts and hub_shared_data_path
+# is set (exported by the playbook from installer inventory).
+hub_nfs_checks_applicable() {
+  local hub_count shared_path
+  hub_count="${AAP_HUB_HOST_COUNT:-0}"
+  shared_path="${hub_shared_data_path:-}"
+  [[ "${hub_count}" =~ ^[0-9]+$ ]] || hub_count=0
+  [[ "${hub_count}" -ge 2 && -n "${shared_path}" ]]
+}
+
+# Resolve an active NFS mount for hub_shared_data_path (host:dir).
+# Prints: TARGET|SOURCE|FSTYPE|OPTIONS  (one line) or empty if not mounted.
+hub_nfs_find_mount() {
+  local shared_path="${1:-}"
+  local path_norm candidate line target source fstype options
+
+  [[ -n "${shared_path}" ]] || return 1
+  path_norm="${shared_path%/}"
+
+  if have findmnt; then
+    for candidate in "${shared_path}" "${path_norm}" "${path_norm}/"; do
+      line="$(findmnt -n -S "${candidate}" -o TARGET,SOURCE,FSTYPE,OPTIONS -P 2>/dev/null | head -n1)"
+      [[ -n "${line}" ]] || continue
+      target="$(printf '%s\n' "${line}" | sed -n 's/.*TARGET="\([^"]*\)".*/\1/p')"
+      source="$(printf '%s\n' "${line}" | sed -n 's/.*SOURCE="\([^"]*\)".*/\1/p')"
+      fstype="$(printf '%s\n' "${line}" | sed -n 's/.*FSTYPE="\([^"]*\)".*/\1/p')"
+      options="$(printf '%s\n' "${line}" | sed -n 's/.*OPTIONS="\([^"]*\)".*/\1/p')"
+      case "${fstype}" in nfs|nfs4)
+        printf '%s|%s|%s|%s\n' "${target}" "${source}" "${fstype}" "${options}"
+        return 0
+        ;;
+      esac
+    done
+  fi
+
+  # Fallback: /proc/mounts (fields: device mountpoint fstype options ...)
+  while read -r source target fstype options _; do
+    case "${fstype}" in nfs|nfs4) ;; *) continue ;; esac
+    if [[ "${source}" == "${shared_path}" || "${source}" == "${path_norm}" || "${source}" == "${path_norm}/" ]]; then
+      printf '%s|%s|%s|%s\n' "${target}" "${source}" "${fstype}" "${options}"
+      return 0
+    fi
+  done < /proc/mounts 2>/dev/null
+
+  return 1
+}
+
+# Extract NFS protocol version from findmnt/mount options or fstype.
+hub_nfs_version_from_mount() {
+  local fstype="${1:-}" options="${2:-}"
+  local vers
+
+  if [[ "${options}" =~ (^|,)(nfs)?vers=([0-9]+(\.[0-9]+)?) ]]; then
+    printf '%s' "${BASH_REMATCH[3]}"
+    return 0
+  fi
+  case "${fstype}" in
+    nfs4) printf '4'; return 0 ;;
+    nfs)  printf '3'; return 0 ;;  # legacy nfs fstype usually implies v3 when vers unset
+  esac
+  printf ''
+  return 1
+}
+
+check_hub_nfs() {
+  hub_nfs_checks_applicable || return 0
+
+  subsection "Hub shared NFS storage"
+
+  local shared_path mount_opts expected_opts
+  shared_path="${hub_shared_data_path}"
+  mount_opts="${hub_shared_data_mount_opts:-rw,sync,hard}"
+  info "Multi-Hub inventory (${AAP_HUB_HOST_COUNT} hosts) with hub_shared_data_path=${shared_path}"
+  detail "Expected mount options (hub_shared_data_mount_opts): ${mount_opts}"
+
+  if [[ ! "${shared_path}" =~ ^[^:]+:.+$ ]]; then
+    fail "hub_shared_data_path must be host:dir (got '${shared_path}')"
+    return 0
+  fi
+
+  if ! have mount.nfs && ! have mount.nfs4 && ! have findmnt; then
+    warn "nfs-utils / findmnt not found — install nfs-utils to validate Hub NFS mounts"
+  fi
+
+  local mount_line target source fstype options nfs_ver
+  mount_line="$(hub_nfs_find_mount "${shared_path}" || true)"
+  if [[ -z "${mount_line}" ]]; then
+    if [[ "${PREINSTALL}" -eq 1 ]]; then
+      warn "NFS share ${shared_path} is not mounted yet — required for multi-Hub; installer mounts it using hub_shared_data_path"
+    else
+      fail "NFS share ${shared_path} is not mounted — required for multi-instance Automation Hub"
+    fi
+    return 0
+  fi
+
+  IFS='|' read -r target source fstype options <<< "${mount_line}"
+  pass "Hub NFS share mounted at ${target} (source ${source}, type ${fstype})"
+
+  # Accessible / not a stale mount
+  if [[ -d "${target}" ]] && ls "${target}" >/dev/null 2>&1; then
+    pass "Hub NFS mount ${target} is accessible"
+  else
+    fail "Hub NFS mount ${target} is not accessible (stale mount or permission denied?)"
+  fi
+
+  # RWX: shared storage must allow read, write, and execute
+  if [[ -r "${target}" && -x "${target}" ]]; then
+    if [[ -w "${target}" ]]; then
+      local probe
+      probe="${target}/.aap26-healthcheck-nfs-$$"
+      if touch "${probe}" 2>/dev/null; then
+        rm -f "${probe}" 2>/dev/null || true
+        pass "Hub NFS mount ${target} is writable (RWX)"
+      else
+        fail "Hub NFS mount ${target} is not writable — Hub needs RWX on shared storage"
+      fi
+    else
+      fail "Hub NFS mount ${target} is not writable — Hub needs RWX on shared storage"
+    fi
+  else
+    fail "Hub NFS mount ${target} lacks read/execute — Hub needs RWX on shared storage"
+  fi
+
+  # Soft-check inventory mount opts are present when already mounted
+  expected_opts="${mount_opts}"
+  local missing_opt=""
+  local opt
+  IFS=',' read -ra _hub_nfs_opts <<< "${expected_opts}"
+  for opt in "${_hub_nfs_opts[@]}"; do
+    opt="$(echo "${opt}" | tr -d '[:space:]')"
+    [[ -z "${opt}" ]] && continue
+    # Skip nfsvers/vers — validated separately below
+    case "${opt}" in vers=*|nfsvers=*) continue ;; esac
+    case ",${options}," in
+      *",${opt},"*) ;;
+      *) missing_opt="${missing_opt:+${missing_opt},}${opt}" ;;
+    esac
+  done
+  if [[ -n "${missing_opt}" ]]; then
+    warn "Hub NFS mount options missing '${missing_opt}' (active: ${options}; inventory default/expected: ${expected_opts})"
+  else
+    detail "Active mount options: ${options}"
+  fi
+
+  nfs_ver="$(hub_nfs_version_from_mount "${fstype}" "${options}")"
+  if [[ -z "${nfs_ver}" ]]; then
+    warn "Could not determine NFS protocol version for ${target} (fstype=${fstype}, options=${options})"
+  elif [[ "${nfs_ver}" == 4* ]]; then
+    pass "Hub NFS protocol version ${nfs_ver} (NFSv4+)"
+  elif [[ "${nfs_ver}" == 3* || "${nfs_ver}" == "2" ]]; then
+    warn "Hub NFS protocol version ${nfs_ver} — NFSv4+ is recommended for Automation Hub shared storage"
+  else
+    info "Hub NFS protocol version ${nfs_ver}"
+  fi
+}
+
 check_hub() {
   section "Automation Hub role checks"
 
@@ -2854,6 +3125,8 @@ except Exception: print("")' 2>/dev/null)"
   # Content/artifact storage space.
   local graphroot; graphroot="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null)"
   detail "Confirm artifact storage volume has headroom (often a dedicated mount)."
+
+  check_hub_nfs
 
   check_cert_expiry "$(node_fqdn)" "${HUB_NGINX_HTTPS_PORT}" "Hub (${HUB_NGINX_HTTPS_PORT})"
   check_migrations "${pulp_api:-${pulp_worker}}" "Hub" pulpcore-manager
@@ -2947,6 +3220,12 @@ summary() {
 }
 
 # ------------------------------- main --------------------------------------
+# Keep DB_EXTERNAL in sync with --external-db for both preinstall and existing
+# installation paths (ICU checks and secret skips use DB_EXTERNAL).
+if [[ "${EXTERNAL_DB}" -eq 1 ]]; then
+  DB_EXTERNAL=1
+fi
+
 if [[ "${NO_HEADER}" -eq 0 ]]; then
   if [[ "${PREINSTALL}" -eq 1 ]]; then
     printf '%sAAP 2.6 Containerized Pre-install Checks%s\n' "${C_BOLD}" "${C_RST}"
@@ -2963,12 +3242,19 @@ if [[ "${PREINSTALL}" -eq 1 ]]; then
   common_checks
   if [[ "${NODETYPE}" == "database" ]]; then
     check_database
+  elif [[ "${NODETYPE}" == "automationhub" || "${NODETYPE}" == "aio" ]]; then
+    check_hub_nfs
   fi
 else
   # Resolve whether the database is external: explicit flag, OR no local
-  # PostgreSQL container present (auto-detect). Affects secret + DB validation.
+  # PostgreSQL container present (auto-detected). Affects secret + DB validation.
+  # --nodetype database with --external-db is a native PostgreSQL host (psql).
   if [[ "${NODETYPE}" == "database" ]]; then
-    DB_EXTERNAL=0
+    if [[ "${EXTERNAL_DB}" -eq 1 ]]; then
+      DB_EXTERNAL=1
+    else
+      DB_EXTERNAL=0
+    fi
   elif [[ "${EXTERNAL_DB}" -eq 1 || -z "$(find_container 'postgres')" ]]; then
     DB_EXTERNAL=1
   else

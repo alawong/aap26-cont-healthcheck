@@ -75,6 +75,7 @@
         aap_healthcheck_script_environment:
           AAP_TOKEN: "{{ aap_api_token }}"
           AAP_GATEWAY_PRIMARY_HOST: "{{ groups['automationgateway'] | default([]) | first | default('') }}"
+          AAP_HUB_HOST_COUNT: "{{ groups['automationhub'] | default([]) | length }}"
           REDIS_MODE: "{{ redis_mode | default('') }}"
 
     - name: Add matching installer inventory variables to healthcheck script environment
@@ -193,6 +194,8 @@
         cmd: >-
           {{ aap_healthcheck_script_src }}
           --nodetype database
+          --external-db
+          --db-host 127.0.0.1:{{ aap_healthcheck_pg_port }}
           --no-color
           --no-header
           --no-summary

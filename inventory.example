@@ -22,12 +22,14 @@ eda.example.com
 db.example.com
 
 # External / managed PostgreSQL (no [database] group required):
-# Set pg_host (and optionally pg_port) in [all:vars], or per-component
-# *_pg_host variables such as gateway_pg_host / controller_pg_host.
+# Set pg_host (and optionally pg_port / postgresql_port) in [all:vars], or
+# per-component *_pg_host / *_pg_port variables.
 #
 # [all:vars]
 # pg_host=rds.example.com
 # pg_port=5432
+# # or a non-default port:
+# # postgresql_port=15432
 # gateway_pg_host=rds.example.com
 # controller_pg_host=rds.example.com
 # hub_pg_host=rds.example.com

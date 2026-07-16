@@ -81,10 +81,11 @@ a permission is insufficient; they do not abort the run:
 | `getent` | `glibc-common` / `bind-utils` | Hostname / forward-DNS consistency. |
 | `ausearch` | `audit` | SELinux AVC denial scan (needs audit log read access). |
 | `redis-cli` | `redis` | Redis connectivity beyond TCP when an external Redis host is configured. |
-| `psql` | `postgresql` | External PostgreSQL SQL checks from non-DB nodes. |
+| `psql` | `postgresql` | External PostgreSQL SQL checks from app nodes, and **required** on external/native database hosts (add_host targets). |
 
 On non-RHEL hosts without `rpm`, the script verifies the required **commands**
-(`ss`, `curl`, `podman`) directly instead of checking RPM names.
+(`ss`, `curl`, and either `podman` or `psql` for external database hosts)
+directly instead of checking RPM names.
 
 ## Installation
 
@@ -109,7 +110,7 @@ If your filesystem is mounted `noexec`, run it with `bash aap26-healthcheck.sh .
 | `--api-host HOST`          | Base host for API probes. Default `https://localhost`.                                                                                                                      |
 | `--token TOKEN`            | Bearer token for authenticated API calls. Visible in `ps`/history — prefer the options below.                                                                               |
 | `--token-file FILE`        | Read the bearer token from the first line of `FILE`.                                                                                                                        |
-| `--external-db`            | The database is external/managed, not a local container. Skips the `postgresql_admin_password` secret requirement. Auto-detected when no local postgres container is found. |
+| `--external-db`            | Database is external/managed (not an AAP Podman postgres). On app nodes: skips `postgresql_admin_password` secret requirement (also auto-detected). On `--nodetype database`: native PostgreSQL via `psql` — Podman is not required. |
 | `--db-host HOST[:PORT]`    | External database host (implies `--external-db`). Enables a TCP reachability test to the DB; port defaults to 5432.                                                         |
 | `--external-redis`         | Redis is external/managed, not a local container. Auto-detected when no local redis container is found.                                                                     |
 | `--redis-host HOST[:PORT]` | External Redis host (implies `--external-redis`). Enables a TCP reachability test to Redis; port defaults to 6379.                                                          |
@@ -179,7 +180,9 @@ playbooks resolve the host in this order:
 
 Port resolution uses `postgresql_port`, then `gateway_pg_port`,
 `controller_pg_port`, `hub_pg_port`, `eda_pg_port`, `pg_port`, or
-`install_pg_port`, defaulting to 5432.
+`install_pg_port`, defaulting to 5432. The same port is used for app-node TCP
+checks (`--db-host HOST:PORT`) and for native `psql` checks on external
+database hosts (SSH/`add_host` plays pass `--db-host 127.0.0.1:<resolved-port>`).
 
 When a host is resolved, the playbooks pass `--db-host HOST:PORT` to the
 healthcheck script (which implies external-DB mode) and add a TCP connectivity
@@ -190,14 +193,15 @@ When `[database]` is empty but PostgreSQL hostnames are set in inventory
 (`pg_host`, `gateway_pg_host`, `controller_pg_host`, `hub_pg_host`,
 `eda_pg_host`), the playbooks register those hosts with
 `ansible.builtin.add_host` and run database checks over **SSH** on the
-PostgreSQL server itself:
+PostgreSQL server itself with **`--external-db`** (native PostgreSQL via
+`psql` — Podman is not required or expected):
 
-- **`aap26-healthcheck.yml`** — `--nodetype database` (post-install checks:
-  server settings, all component databases, connection limits, replication,
-  disk, **hstore** in `hub_pg_database`)
-- **`aap26-preinstall.yml`** — `--preinstall --nodetype database` (host
-  readiness, free PostgreSQL port, and the same database validation checks
-  before install)
+- **`aap26-healthcheck.yml`** — `--nodetype database --external-db` (post-install
+  checks: server settings, all component databases, connection limits,
+  replication, disk, **hstore** in `hub_pg_database`)
+- **`aap26-preinstall.yml`** — `--preinstall --nodetype database --external-db`
+  (host readiness, PostgreSQL listening, and the same database validation
+  checks before install)
 
 Requirements for add_host database checks:
 
@@ -205,8 +209,8 @@ Requirements for add_host database checks:
   managed cloud endpoint such as RDS with no shell access).
 - SSH uses `ansible_user` and `ansible_ssh_private_key_file` from `[all:vars]`
   (override with `aap_healthcheck_database_ssh_*` in `vars/main.yml` if needed).
-- The target host needs **`psql`** (postgresql client/server) for native
-  PostgreSQL, or a rootless **Podman postgres** container for containerized DB.
+- The target host needs **`psql`** on PATH (install the `postgresql` client
+  package). Podman is **not** required for these hosts.
 - Provide `postgresql_admin_*` or `postgres_admin_*` credentials in inventory for
   server-level checks, and `hub_pg_database` / `hub_pg_*` for Hub hstore
   validation.
@@ -375,6 +379,9 @@ health — the control-plane's view of the receptor mesh); Redis; PostgreSQL;
 Receptor container.
 - **hub** — Pulp api/content/worker containers; the unauthenticated Pulp status
 endpoint (parsed for DB-connected + online worker count); Redis; PostgreSQL.
+When inventory has more than one host in `automationhub` **and**
+`hub_shared_data_path` is set, also verifies the NFS share is mounted and
+reports the NFS protocol version (NFSv4+ preferred; NFSv3 warns).
 - **eda** — EDA api/worker containers; the EDA API; Redis; PostgreSQL.
 - **execution** — Receptor container; a receptor-log scan for mesh dialing/TLS
 failures; execution environment images present; and a warning if control-plane

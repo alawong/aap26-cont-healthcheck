@@ -4,7 +4,7 @@ aap_healthcheck_script_src: scripts/aap26-healthcheck.sh
 aap_healthcheck_extra_args: []
 
 aap_healthcheck_inventory_var_pattern: >-
-  (gateway|controller|hub|eda)_pg_|^pg_host$|^pg_port$|postgresql_admin_|^postgres_admin_|^postgresql_port$|^install_pg_port$|^receptor_|redis_|^gateway_redis|^eda_redis|^registry_url$|(gateway|controller|hub|eda)_nginx_
+  (gateway|controller|hub|eda)_pg_|^pg_host$|^pg_port$|postgresql_admin_|^postgres_admin_|^postgresql_port$|^install_pg_port$|^receptor_|redis_|^gateway_redis|^eda_redis|^registry_url$|(gateway|controller|hub|eda)_nginx_|^hub_shared_data_
 
 aap_healthcheck_node_type: "{{ group_names | difference(['all']) | first }}"
 
