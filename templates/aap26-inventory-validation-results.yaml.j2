@@ -6,7 +6,8 @@
 {% set gw_hosts = groups['automationgateway'] | default([]) -%}
 {% set ctrl_hosts = groups['automationcontroller'] | default([]) -%}
 {% set eda_hosts = (groups['automationeda'] | default([])) + (groups['automationedacontroller'] | default([])) -%}
-{% set redis_mode_val = (redis_mode | default('', true) | string | trim | lower) -%}
+{% set redis_mode_val = (redis_mode | default('cluster', true) | string | trim | lower) -%}
+{% if redis_mode_val | length == 0 %}{% set redis_mode_val = 'cluster' %}{% endif -%}
 {% set expected_hub_opts = "rw,sync,hard,noatime,vers=4.1,context=\"system_u:object_r:container_file_t:s0\"" -%}
 {% set crt = client_request_timeout | default('', true) -%}
 {% set gmu = gateway_main_url | default('', true) -%}
@@ -102,7 +103,7 @@ results:
     status: "pass"
     expected: "empty"
     actual: "(empty)"
-    detail: "[redis] group is empty (redis_mode={{ redis_mode_val if redis_mode_val else 'unset/standalone' }})"
+    detail: "[redis] group is empty (redis_mode={{ redis_mode_val }})"
 {% else %}
     status: "fail"
     expected: "empty"

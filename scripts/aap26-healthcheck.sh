@@ -59,6 +59,7 @@ PG_CONTAINER=""    # local managed PostgreSQL container name
 EXTERNAL_REDIS=0   # set by --external-redis; auto-detected otherwise
 REDIS_HOST=""      # external Redis host (optional), enables a reachability test
 REDIS_PORT="6379"
+REDIS_MODE=""      # set by redis_normalize_mode (AAP default: cluster)
 REDIS_EXTERNAL=0   # resolved at runtime (flag OR no local redis container)
 # AAP component NGINX / external listener ports (inventory *_nginx_*_port).
 GATEWAY_EXTERNAL_HTTPS_PORT="443"
@@ -428,6 +429,20 @@ receptor_load_from_inventory_env() {
 receptor_load_from_inventory_env
 
 # Installer inventory redis_* variables are exported by the healthcheck playbook.
+# AAP default for redis_mode is cluster (growth inventories often set standalone).
+redis_normalize_mode() {
+  local mode="${REDIS_MODE:-${redis_mode:-cluster}}"
+  mode="$(printf '%s' "${mode}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [[ -z "${mode}" ]] && mode="cluster"
+  case "${mode}" in
+    cluster|standalone) REDIS_MODE="${mode}" ;;
+    *)
+      warn "Unknown redis_mode '${mode}' — treating as cluster (AAP installer default)"
+      REDIS_MODE="cluster"
+      ;;
+  esac
+}
+
 redis_parse_url_host() {
   local url="$1"
   [[ "${url}" =~ ^redis[s]?://([^:/]+)(:([0-9]+))? ]] || return 1
@@ -452,6 +467,7 @@ redis_host_is_local() {
 
 redis_load_from_inventory_env() {
   local val h port_var
+  redis_normalize_mode
   if [[ "${NODETYPE}" != "redis" ]]; then
     for h in gateway_redis_host eda_redis_host redis_hostname redis_host; do
       val="${!h:-}"
@@ -469,7 +485,7 @@ redis_load_from_inventory_env() {
       val="${eda_redis_url:-}"
       [[ -n "${val}" ]] && redis_parse_url_host "${val}"
     fi
-    if [[ -z "${REDIS_HOST}" && "${REDIS_MODE:-}" == "standalone" && -n "${AAP_GATEWAY_PRIMARY_HOST:-}" ]]; then
+    if [[ -z "${REDIS_HOST}" && "${REDIS_MODE}" == "standalone" && -n "${AAP_GATEWAY_PRIMARY_HOST:-}" ]]; then
       REDIS_HOST="${AAP_GATEWAY_PRIMARY_HOST}"
       EXTERNAL_REDIS=1
     fi
@@ -1276,21 +1292,27 @@ timeout_to_seconds() {
 }
 
 # Verify client_request_timeout cascaded into ~/aap Nginx/Envoy configs.
+# AAP derives inner timeouts downward from client_request_timeout:
+#   Envoy request_timeout (+ gRPC auth) < client_request_timeout
+#   Nginx/uWSGI read timeouts <= Envoy request_timeout
+# So values below the inventory setting are expected; values above it are not.
 # Runs for every node type; WARN when this host has no timeout configs.
 check_client_request_timeout() {
   [[ "${PREINSTALL}" -eq 1 ]] && return 0
 
   section "client_request_timeout configuration"
 
-  local expected found_any=0 matched=0 too_low="" sample=""
-  local aap_root conf_file line key val secs
+  local expected found_any=0 too_high="" sample=""
+  local aap_root conf_file line key val secs max_found=0
+  # Installer default for client_request_timeout is 30s; used to detect stale configs.
+  local installer_default=30
 
   expected="${client_request_timeout:-}"
   if [[ -z "${expected}" || ! "${expected}" =~ ^[0-9]+$ ]]; then
     expected="${EXPECTED_CLIENT_REQUEST_TIMEOUT_DEFAULT}"
     info "client_request_timeout not in environment — expecting site default ${expected}s"
   else
-    info "Inventory client_request_timeout=${expected}s"
+    info "Inventory client_request_timeout=${expected}s (inner Nginx/Envoy timeouts are derived and may be lower)"
   fi
 
   aap_root="${HOME}/aap"
@@ -1315,26 +1337,27 @@ check_client_request_timeout() {
         continue
       fi
       secs="$(timeout_to_seconds "${val}" || true)"
-      [[ -z "${secs}" ]] && continue
+      [[ -z "${secs}" || ! "${secs}" =~ ^[0-9]+$ ]] && continue
       found_any=1
       sample="${sample:+${sample}; }${key}=${val} (${conf_file#"${HOME}/"})"
-      if [[ "${secs}" -eq "${expected}" ]]; then
-        matched=1
-      elif [[ "${secs}" -lt "${expected}" ]]; then
-        too_low="${too_low:+${too_low}; }${key}=${val} in ${conf_file#"${HOME}/"}"
+      if [[ "${secs}" -gt "${max_found}" ]]; then
+        max_found="${secs}"
+      fi
+      if [[ "${secs}" -gt "${expected}" ]]; then
+        too_high="${too_high:+${too_high}; }${key}=${val} in ${conf_file#"${HOME}/"}"
       fi
     done < <(grep -Eih 'proxy_read_timeout|uwsgi_read_timeout|request_timeout' "${conf_file}" 2>/dev/null || true)
   done < <(find "${aap_root}" \( -name '*.conf' -o -name '*.yml' -o -name '*.yaml' -o -name '*.json' \) 2>/dev/null)
 
-  if [[ "${matched}" -eq 1 ]]; then
-    pass "Found timeout directive(s) matching client_request_timeout=${expected}s under ${aap_root}"
-    detail "${sample}"
-  elif [[ -n "${too_low}" ]]; then
-    fail "Timeout directives under ${aap_root} are below client_request_timeout=${expected}s: ${too_low}"
-  elif [[ "${found_any}" -eq 1 ]]; then
-    warn "Timeout directives found under ${aap_root} but none equal ${expected}s — review: ${sample}"
-  else
+  if [[ -n "${too_high}" ]]; then
+    fail "Timeout directive(s) under ${aap_root} exceed client_request_timeout=${expected}s (cascade broken): ${too_high}"
+  elif [[ "${found_any}" -eq 0 ]]; then
     warn "No Nginx/Envoy timeout directives found under ${aap_root} on this ${NODETYPE} node"
+  elif [[ "${expected}" -gt "${installer_default}" && "${max_found}" -le "${installer_default}" ]]; then
+    warn "Timeouts under ${aap_root} look like installer defaults (max ${max_found}s) while client_request_timeout=${expected}s — re-run the installer after raising the inventory value. Found: ${sample}"
+  else
+    pass "Timeout directives under ${aap_root} respect cascade (all <= client_request_timeout=${expected}s; max observed ${max_found}s)"
+    detail "${sample}"
   fi
 }
 
@@ -1586,7 +1609,7 @@ redis_ping_check() {
 }
 
 check_redis_cluster_bus() {
-  [[ "${REDIS_MODE:-}" != "cluster" ]] && return 0
+  [[ "${REDIS_MODE}" != "cluster" ]] && return 0
   if have ss && port_listening 16379; then
     pass "Redis cluster bus listening on 16379/tcp"
   else
@@ -1600,7 +1623,7 @@ check_redis() {
   if [[ -n "${c}" && "${REDIS_EXTERNAL}" -eq 0 ]]; then
     pass "Redis container present (${c})"
     redis_ping_check "${c}"
-    if [[ "${REDIS_MODE:-}" == "cluster" ]]; then
+    if [[ "${REDIS_MODE}" == "cluster" ]]; then
       check_redis_cluster_bus
     elif have ss && port_listening 16379; then
       info "Redis cluster bus 16379/tcp listening — REDIS_MODE is not cluster"
@@ -1608,14 +1631,14 @@ check_redis() {
     return
   fi
 
-  info "Redis is external/managed (REDIS_MODE=${REDIS_MODE:-unknown})"
+  info "Redis is external/managed (REDIS_MODE=${REDIS_MODE})"
   if [[ -n "${REDIS_HOST}" ]]; then
     check_tcp_reachable "External Redis" "${REDIS_HOST}" "${REDIS_PORT}"
     redis_ping_check ""
-  elif [[ "${REDIS_MODE:-}" == "standalone" ]]; then
+  elif [[ "${REDIS_MODE}" == "standalone" ]]; then
     warn "No Redis host resolved — for REDIS_MODE=standalone the installer defaults to the first [automationgateway] host"
   else
-    info "Set inventory gateway_redis_host, eda_redis_host, redis_host, or pass --redis-host HOST[:PORT]"
+    info "Set inventory gateway_redis_host, eda_redis_host, redis_host, [redis] hosts, or pass --redis-host HOST[:PORT]"
   fi
 }
 
@@ -1651,10 +1674,10 @@ check_redis_node() {
 
   redis_ping_check "${c}"
 
-  if [[ "${REDIS_MODE:-}" == "cluster" ]]; then
+  if [[ "${REDIS_MODE}" == "cluster" ]]; then
     check_redis_cluster_bus
   else
-    info "Redis mode: ${REDIS_MODE:-standalone}"
+    info "Redis mode: ${REDIS_MODE}"
     if have ss && port_listening 16379; then
       info "Redis cluster bus 16379/tcp listening — REDIS_MODE is not cluster"
     fi
@@ -2927,7 +2950,7 @@ check_ports_preinstall() {
       ;;
     redis)
       check_port_free fail "${REDIS_PORT}"
-      [[ "${REDIS_MODE:-}" == "cluster" ]] && check_port_free fail 16379
+      [[ "${REDIS_MODE}" == "cluster" ]] && check_port_free fail 16379
       ;;
     aio)        check_port_free fail "${GATEWAY_EXTERNAL_HTTPS_PORT}" "${CONTROLLER_NGINX_HTTPS_PORT}" "${HUB_NGINX_HTTPS_PORT}" "${EDA_NGINX_HTTPS_PORT}" "${GATEWAY_NGINX_HTTPS_PORT}" "${RECEPTOR_PORT}"
                 check_port_free warn "${CONTROLLER_NGINX_HTTP_PORT}" "${HUB_NGINX_HTTP_PORT}" "${EDA_NGINX_HTTP_PORT}" ;;
@@ -3003,7 +3026,7 @@ check_ports_existing() {
       else
         fail "Not listening on ${REDIS_PORT}/tcp (Redis required for nodetype 'redis')"
       fi
-      if [[ "${REDIS_MODE:-}" == "cluster" ]]; then
+      if [[ "${REDIS_MODE}" == "cluster" ]]; then
         if port_listening 16379; then pass "Redis cluster bus listening on 16379/tcp"
         else fail "REDIS_MODE=cluster but cluster bus 16379/tcp not listening"
         fi
@@ -3036,7 +3059,7 @@ check_ports_existing() {
         check_infra_port redis "${REDIS_PORT}" "Redis"
         local rc; rc="$(find_container redis)"
         if [[ -n "${rc}" ]]; then
-          if [[ "${REDIS_MODE:-}" == "cluster" ]]; then
+          if [[ "${REDIS_MODE}" == "cluster" ]]; then
             if port_listening 16379; then pass "Redis cluster bus listening on 16379/tcp (clustered)"
             else fail "REDIS_MODE=cluster but cluster bus 16379/tcp not listening"
             fi

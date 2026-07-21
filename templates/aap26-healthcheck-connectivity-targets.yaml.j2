@@ -23,7 +23,7 @@
    and aap_healthcheck_redis_host | default('') | trim | length > 0
    and aap_healthcheck_redis_host not in self_hosts -%}
 {% set ns.targets = ns.targets + [{'label': 'Redis', 'host': aap_healthcheck_redis_host, 'port': aap_healthcheck_redis_port | int, 'severity': 'fail'}] -%}
-{% if redis_mode | default('') == 'cluster' -%}
+{% if redis_mode | default('cluster') == 'cluster' -%}
 {% set ns.targets = ns.targets + [{'label': 'Redis cluster bus', 'host': aap_healthcheck_redis_host, 'port': 16379, 'severity': 'fail'}] -%}
 {% endif -%}
 {% endif -%}

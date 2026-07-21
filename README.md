@@ -201,7 +201,7 @@ by themselves (node healthcheck / pre-install FAILs still can).
 | Check                        | Required value                                                                                                                                            |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[database]` group           | Empty (use `pg_host` / `*_pg_host` for external PostgreSQL)                                                                                               |
-| `[redis]` group              | Empty unless `redis_mode=cluster`, in which case **≥ 6** hosts                                                                                            |
+| `[redis]` group              | **≥ 6** hosts when `redis_mode` is `cluster` (**installer default** if unset); empty when `redis_mode=standalone` |
 | `client_request_timeout`     | `>= 300`                                                                                                                                                  |
 | `gateway_main_url`           | Set to a non-empty URL                                                                                                                                    |
 | PostgreSQL `*_pg_password`   | Always expected for each deployed component. Soft check **WARN**s if not visible in inventory (may be supplied via `-e @vault.yml`). |
@@ -219,10 +219,12 @@ The healthcheck script also verifies applied configuration:
 
 - `client_request_timeout` **(all node types)** — after install, scans
 `$HOME/aap` for Nginx `proxy_read_timeout` / `uwsgi_read_timeout` and Envoy
-`request_timeout` values derived from inventory `client_request_timeout`
-(site default **300** when unset). PASS when a matching value is found; FAIL
-when timeouts are present but too low; WARN when `$HOME/aap` has no such
-directives (common on nodes without a web frontend).
+`request_timeout` derived from inventory `client_request_timeout` (site default
+**300** when unset). AAP cascades these **downward** (inner timeouts are
+normally **lower** than `client_request_timeout`). **PASS** when all found
+values are `<=` the inventory setting; **FAIL** only if any exceed it;
+**WARN** if none are found, or if values still look like the installer default
+(30s) while inventory expects a higher value.
 - **Hub NFS (Hub only)** — when multi-Hub, `hub_shared_data_path` is set, and
 `hub_storage_backend` is `file` (default if unset; set another backend to skip),
 checks the active NFS mount options and persistence in `/etc/fstab` and/or

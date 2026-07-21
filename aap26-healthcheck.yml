@@ -24,7 +24,7 @@
 # *_pg_* vars are also set).
 #
 # Both playbooks soft-validate site inventory expectations up front (empty
-# [database]; [redis] empty unless redis_mode=cluster then >=6 hosts;
+# [database]; [redis] >=6 hosts when redis_mode=cluster (installer default if unset); empty when standalone;
 # client_request_timeout>=300, gateway_main_url set; multi-Hub file backend
 # requires hub_shared_data_path; hub_shared_data_mount_opts is informational).
 # Results are written to aap26-inventory-validation-report.txt and do not abort
@@ -89,7 +89,7 @@
           AAP_TOKEN: "{{ aap_api_token }}"
           AAP_GATEWAY_PRIMARY_HOST: "{{ groups['automationgateway'] | default([]) | first | default('') }}"
           AAP_HUB_HOST_COUNT: "{{ groups['automationhub'] | default([]) | length }}"
-          REDIS_MODE: "{{ redis_mode | default('') }}"
+          REDIS_MODE: "{{ redis_mode | default('cluster') }}"
 
     - name: Add matching installer inventory variables to healthcheck script environment
       ansible.builtin.set_fact:
@@ -192,7 +192,7 @@
       ansible.builtin.set_fact:
         aap_healthcheck_script_environment:
           AAP_GATEWAY_PRIMARY_HOST: "{{ groups['automationgateway'] | default([]) | first | default('') }}"
-          REDIS_MODE: "{{ redis_mode | default('') }}"
+          REDIS_MODE: "{{ redis_mode | default('cluster') }}"
 
     - name: Add matching installer inventory variables to database host script environment
       ansible.builtin.set_fact:
