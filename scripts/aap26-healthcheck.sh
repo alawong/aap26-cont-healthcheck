@@ -50,6 +50,7 @@ DB_HOST=""         # external DB host (optional), enables a reachability test
 DB_PORT="5432"
 DB_PORT_FROM_CLI=0 # 1 when --db-host HOST:PORT supplied an explicit port
 DB_EXTERNAL=0      # resolved at runtime (flag OR no local postgres container)
+SKIP_POSTGRES=0    # 1 = skip PostgreSQL checks (--skip-postgres)
 PG_DATABASE=""     # component database (e.g. gateway_pg_database)
 PG_USERNAME=""     # component DB user (e.g. gateway_pg_username)
 PG_PASSWORD=""     # component DB password (e.g. gateway_pg_password)
@@ -124,6 +125,8 @@ Options:
   --db-host HOST[:PORT]
                       External database host (implies --external-db). Enables a
                         TCP reachability test to the DB (default port 5432).
+  --skip-postgres     Skip PostgreSQL checks (SQL, listener, hstore, component
+                        DBs). Also via AAP_HEALTHCHECK_SKIP_POSTGRES=1.
   --pg-database NAME  Component database name (inventory: gateway_pg_database,
                         controller_pg_database, hub_pg_database, etc.).
                         Defaults when unset: gateway, awx, pulp (PAH), eda.
@@ -189,6 +192,7 @@ while [[ $# -gt 0 ]]; do
     --external-db)  EXTERNAL_DB=1; shift ;;
     --db-host)      DB_HOST="${2:-}"; EXTERNAL_DB=1; shift 2 ;;
     --db-host=*)    DB_HOST="${1#*=}"; EXTERNAL_DB=1; shift ;;
+    --skip-postgres) SKIP_POSTGRES=1; shift ;;
     --pg-database)  PG_DATABASE="${2:-}"; shift 2 ;;
     --pg-database=*) PG_DATABASE="${1#*=}"; shift ;;
     --pg-username)  PG_USERNAME="${2:-}"; shift 2 ;;
@@ -217,6 +221,10 @@ done
 
 case "${AAP_HEALTHCHECK_PREINSTALL:-}" in
   1|true|yes|TRUE|YES) PREINSTALL=1 ;;
+esac
+
+case "${AAP_HEALTHCHECK_SKIP_POSTGRES:-}" in
+  1|true|yes|TRUE|YES) SKIP_POSTGRES=1 ;;
 esac
 
 NODETYPE="$(echo "${NODETYPE}" | tr '[:upper:]' '[:lower:]')"
@@ -1714,6 +1722,11 @@ pg_maybe_check_all_aap_databases() {
 }
 
 check_postgres() {
+  if [[ "${SKIP_POSTGRES}" -eq 1 ]]; then
+    info "PostgreSQL checks skipped (--skip-postgres / AAP_HEALTHCHECK_SKIP_POSTGRES)"
+    return 0
+  fi
+
   section "PostgreSQL"
 
   if ! pg_init_context; then
@@ -2474,6 +2487,11 @@ check_database_placement() {
 }
 
 check_database() {
+  if [[ "${SKIP_POSTGRES}" -eq 1 ]]; then
+    info "PostgreSQL checks skipped (--skip-postgres / AAP_HEALTHCHECK_SKIP_POSTGRES)"
+    return 0
+  fi
+
   section "Dedicated database host role checks"
 
   if is_external_database_host; then
@@ -2941,7 +2959,9 @@ check_ports_preinstall() {
     execution_nodes|hop_nodes)
       check_port_free fail "${RECEPTOR_PORT}" ;;
     database)
-      if is_external_database_host; then
+      if [[ "${SKIP_POSTGRES}" -eq 1 ]]; then
+        info "PostgreSQL listener checks skipped (--skip-postgres)"
+      elif is_external_database_host; then
         # External/native PostgreSQL must already be listening before AAP install.
         check_database_listener_port
       else
@@ -3018,7 +3038,11 @@ check_ports_existing() {
       fi
       ;;
     database)
-      check_database_listener_port
+      if [[ "${SKIP_POSTGRES}" -eq 1 ]]; then
+        info "PostgreSQL listener checks skipped (--skip-postgres)"
+      else
+        check_database_listener_port
+      fi
       ;;
     redis)
       if port_listening "${REDIS_PORT}"; then
@@ -3038,12 +3062,16 @@ check_ports_existing() {
 
   # PostgreSQL (5432) — dedicated database host must listen; app nodes check only
   # when a local postgres container is present.
-  case "${NODETYPE}" in
-    database|redis)
-      ;;
-    automationgateway|automationcontroller|automationhub|automationeda|automationedacontroller|aio)
-      check_infra_port postgres "${DB_PORT}" "PostgreSQL" ;;
-  esac
+  if [[ "${SKIP_POSTGRES}" -eq 0 ]]; then
+    case "${NODETYPE}" in
+      database|redis)
+        ;;
+      automationgateway|automationcontroller|automationhub|automationeda|automationedacontroller|aio)
+        check_infra_port postgres "${DB_PORT}" "PostgreSQL" ;;
+    esac
+  else
+    info "PostgreSQL infra port checks skipped (--skip-postgres)"
+  fi
 
   # Redis — gateway and EDA are the documented Redis clients; external Redis is
   # validated via TCP/PING rather than a local listener.

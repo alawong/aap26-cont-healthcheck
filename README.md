@@ -125,6 +125,7 @@ If your filesystem is mounted `noexec`, run it with `bash aap26-healthcheck.sh .
 | `--token-file FILE`        | Read the bearer token from the first line of `FILE`.                                                                                                                                                                                 |
 | `--external-db`            | Database is external/managed (not an AAP Podman postgres). On app nodes: skips `postgresql_admin_password` secret requirement (also auto-detected). On `--nodetype database`: native PostgreSQL via `psql` — Podman is not required. |
 | `--db-host HOST[:PORT]`    | External database host (implies `--external-db`). Enables a TCP reachability test to the DB; port defaults to 5432.                                                                                                                  |
+| `--skip-postgres`          | Skip PostgreSQL checks (SQL, listener, hstore, component DBs). Also `AAP_HEALTHCHECK_SKIP_POSTGRES=1` or playbook `aap_healthcheck_check_postgres=false`.                                                                              |
 | `--external-redis`         | Redis is external/managed, not a local container. Auto-detected when no local redis container is found.                                                                                                                              |
 | `--redis-host HOST[:PORT]` | External Redis host (implies `--external-redis`). Enables a TCP reachability test to Redis; port defaults to 6379.                                                                                                                   |
 | `--log-lines N`            | Lines of container log to scan for errors. Default `200`.                                                                                                                                                                            |
@@ -348,6 +349,7 @@ without changing the playbook.
 | Variable                     | Description                                                    |
 | ---------------------------- | -------------------------------------------------------------- |
 | `aap_healthcheck_extra_args` | Extra arguments forwarded to the script, e.g. `["--verbose"]`. |
+| `aap_healthcheck_check_postgres` | Set `false` to skip PostgreSQL checks (SQL/listener/hstore, soft inventory PG credential checks, DB `add_host` SSH play, and PG TCP probes). Same as `--skip-postgres`. Default `true`. |
 | `aap_api_token`              | Override the vault-encrypted token from the playbook.          |
 
 

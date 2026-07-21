@@ -15,6 +15,7 @@
 #                                 under reports/preinstall/<environment>/<timestamp>/
 #   aap_healthcheck_extra_args  - extra CLI args, e.g. ['--verbose']
 #   aap_healthcheck_script_src  - local path to the script (default: repo script)
+#   aap_healthcheck_check_postgres - set false to skip PostgreSQL checks (--skip-postgres)
 #
 # Installer inventory variables matching (gateway|controller|hub|eda)_pg_*,
 # pg_host, pg_port, postgresql_admin_*, receptor_*, redis_*, and registry_url are
@@ -51,7 +52,9 @@
                hub_pg_host | default('', true),
                eda_pg_host | default('', true)
              ] | map('string') | map('trim') | reject('equalto', '') | unique | list }}
-      when: (groups['database'] | default([]) | length) == 0
+      when:
+        - aap_healthcheck_check_postgres | default(true) | bool
+        - (groups['database'] | default([]) | length) == 0
 
     - name: Add PostgreSQL hosts to inventory for database pre-install checks over SSH
       ansible.builtin.add_host:
@@ -63,6 +66,7 @@
         ansible_ssh_common_args: "{{ aap_healthcheck_database_ssh_common_args | default(omit, true) }}"
       loop: "{{ aap_healthcheck_inventory_pg_hosts | default([]) }}"
       when:
+        - aap_healthcheck_check_postgres | default(true) | bool
         - (groups['database'] | default([]) | length) == 0
         - aap_healthcheck_inventory_pg_hosts | default([]) | length > 0
 
@@ -70,6 +74,7 @@
       ansible.builtin.set_fact:
         aap_healthcheck_registered_database_hosts: "{{ groups.get('aap_database_hosts', []) | sort | list }}"
       when:
+        - aap_healthcheck_check_postgres | default(true) | bool
         - (groups['database'] | default([]) | length) == 0
         - groups.get('aap_database_hosts', []) | length > 0
 
@@ -182,6 +187,10 @@
     aap_healthcheck_node_type: database
 
   tasks:
+    - name: Skip database host pre-install when PostgreSQL checks are disabled
+      ansible.builtin.meta: end_host
+      when: not (aap_healthcheck_check_postgres | default(true) | bool)
+
     - name: Build database host pre-install script environment
       ansible.builtin.set_fact:
         aap_healthcheck_script_environment:

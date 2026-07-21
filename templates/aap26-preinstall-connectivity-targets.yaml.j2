@@ -8,6 +8,7 @@
    | regex_replace('/.*', '')
    | trim -%}
 {% if nodetype in ['automationgateway', 'automationcontroller', 'automationhub', 'automationeda', 'automationedacontroller', 'aio']
+   and (aap_healthcheck_check_postgres | default(true) | bool)
    and aap_healthcheck_pg_host | default('') | trim | length > 0
    and aap_healthcheck_pg_host not in self_hosts -%}
 {% set ns.targets = ns.targets + [{'label': 'PostgreSQL', 'host': aap_healthcheck_pg_host, 'port': aap_healthcheck_pg_port | int, 'severity': 'fail'}] -%}

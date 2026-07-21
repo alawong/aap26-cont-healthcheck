@@ -4,8 +4,12 @@
     hosts in [database] even when *_pg_* vars are also set. -#}
 {%- set args = [] -%}
 {%- set db_group_empty = aap_healthcheck_external_database | default((groups['database'] | default([]) | length) == 0) | bool -%}
-{%- if db_group_empty and aap_healthcheck_pg_host | default('') | trim | length > 0 -%}
+{%- set check_pg = aap_healthcheck_check_postgres | default(true) | bool -%}
+{%- if check_pg and db_group_empty and aap_healthcheck_pg_host | default('') | trim | length > 0 -%}
 {%- set args = args + ['--db-host', aap_healthcheck_pg_host ~ ':' ~ aap_healthcheck_pg_port] -%}
+{%- endif -%}
+{%- if not check_pg -%}
+{%- set args = args + ['--skip-postgres'] -%}
 {%- endif -%}
 {%- if aap_healthcheck_redis_host | default('') | trim | length > 0 -%}
 {%- set args = args + ['--redis-host', aap_healthcheck_redis_host ~ ':' ~ aap_healthcheck_redis_port] -%}

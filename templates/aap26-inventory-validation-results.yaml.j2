@@ -143,6 +143,7 @@ results:
     detail: "gateway_main_url must be set in inventory"
 {% endif %}
 
+{% if aap_healthcheck_check_postgres | default(true) | bool %}
   - name: "PostgreSQL *_pg_password"
 {% if not any_component_needed %}
     status: "skip"
@@ -195,6 +196,23 @@ results:
     expected: "postgresql_admin_username and postgresql_admin_password (optional)"
     actual: "(unset)"
     detail: "Admin credentials not set — ensure component DBs/users already exist and match *_pg_username / *_pg_database (or supply admin vars / vault at install time)"
+{% endif %}
+{% else %}
+  - name: "PostgreSQL *_pg_password"
+    status: "skip"
+    expected: "*_pg_password for each deployed component"
+    actual: "n/a (aap_healthcheck_check_postgres=false)"
+    detail: "Skipped — PostgreSQL checks disabled"
+  - name: "PostgreSQL *_pg_username / *_pg_database / *_pg_host"
+    status: "skip"
+    expected: "explicit *_pg_username, *_pg_database, and *_pg_host"
+    actual: "n/a (aap_healthcheck_check_postgres=false)"
+    detail: "Skipped — PostgreSQL checks disabled"
+  - name: "PostgreSQL admin credentials"
+    status: "skip"
+    expected: "postgresql_admin_username and postgresql_admin_password (optional)"
+    actual: "n/a (aap_healthcheck_check_postgres=false)"
+    detail: "Skipped — PostgreSQL checks disabled"
 {% endif %}
 
 {% if hub_shared_required %}
