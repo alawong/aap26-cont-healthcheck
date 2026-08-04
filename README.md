@@ -219,13 +219,16 @@ by themselves (node healthcheck / pre-install FAILs still can).
 The healthcheck script also verifies applied configuration:
 
 - `client_request_timeout` **(all node types)** — after install, scans
-`$HOME/aap` for Nginx `proxy_read_timeout` / `uwsgi_read_timeout` and Envoy
-`request_timeout` derived from inventory `client_request_timeout` (site default
-**300** when unset). AAP cascades these **downward** (inner timeouts are
-normally **lower** than `client_request_timeout`). **PASS** when all found
-values are `<=` the inventory setting; **FAIL** only if any exceed it;
-**WARN** if none are found, or if values still look like the installer default
-(30s) while inventory expects a higher value.
+`$HOME/aap` Nginx/Envoy-style configs (`*/nginx/*`, `*/envoy/*`, `*.conf`) for
+`proxy_read_timeout` / `uwsgi_read_timeout` / `request_timeout` derived from
+inventory `client_request_timeout` (site default **300** when unset). Controller
+project SCM and job data (`*/projects/*`, `*/eda/data/*`, `*/controller/data/*`,
+`*/hub/data/*`, `*/job_execution/*`, …) are excluded so Ansible/EDA vars named
+`request_timeout` are not mistaken for Envoy. AAP cascades these **downward**
+(inner timeouts are normally **lower** than `client_request_timeout`). **PASS**
+when all found values are `<=` the inventory setting; **FAIL** only if any
+exceed it; **WARN** if none are found, or if values still look like the
+installer default (30s) while inventory expects a higher value.
 - **Hub NFS (Hub only)** — when multi-Hub, `hub_shared_data_path` is set, and
 `hub_storage_backend` is `file` (default if unset; set another backend to skip),
 checks the active NFS mount options and persistence in `/etc/fstab` and/or

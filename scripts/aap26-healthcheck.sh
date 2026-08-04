@@ -1304,6 +1304,9 @@ timeout_to_seconds() {
 #   Envoy request_timeout (+ gRPC auth) < client_request_timeout
 #   Nginx/uWSGI read timeouts <= Envoy request_timeout
 # So values below the inventory setting are expected; values above it are not.
+# Scans only Nginx/Envoy-style config paths — excludes Controller/EDA/Hub
+# project SCM and runtime data trees (e.g. */projects/*, */eda/data/*) that may
+# define unrelated request_timeout variables.
 # Runs for every node type; WARN when this host has no timeout configs.
 check_client_request_timeout() {
   [[ "${PREINSTALL}" -eq 1 ]] && return 0
@@ -1355,7 +1358,27 @@ check_client_request_timeout() {
         too_high="${too_high:+${too_high}; }${key}=${val} in ${conf_file#"${HOME}/"}"
       fi
     done < <(grep -Eih 'proxy_read_timeout|uwsgi_read_timeout|request_timeout' "${conf_file}" 2>/dev/null || true)
-  done < <(find "${aap_root}" \( -name '*.conf' -o -name '*.yml' -o -name '*.yaml' -o -name '*.json' \) 2>/dev/null)
+  done < <(
+    # Prune component project SCM and runtime data trees so unrelated
+    # request_timeout vars (Ansible/EDA projects, job artifacts) are ignored.
+    find "${aap_root}" \
+      \( \
+        -path '*/projects' -o -path '*/projects/*' -o \
+        -path '*/job_execution' -o -path '*/job_execution/*' -o \
+        -path '*/collections' -o -path '*/collections/*' -o \
+        -path '*/.git' -o -path '*/.git/*' -o \
+        -path '*/eda/data' -o -path '*/eda/data/*' -o \
+        -path '*/eda/projects' -o -path '*/eda/projects/*' -o \
+        -path '*/controller/data' -o -path '*/controller/data/*' -o \
+        -path '*/hub/data' -o -path '*/hub/data/*' \
+      \) -prune -o \
+      -type f \( \
+        -path '*/nginx/*' -o \
+        -path '*/envoy/*' -o \
+        -path '*/gateway*proxy/*' -o \
+        -name '*.conf' \
+      \) -print 2>/dev/null
+  )
 
   if [[ -n "${too_high}" ]]; then
     fail "Timeout directive(s) under ${aap_root} exceed client_request_timeout=${expected}s (cascade broken): ${too_high}"
