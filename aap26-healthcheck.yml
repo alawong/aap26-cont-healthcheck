@@ -15,6 +15,7 @@
 #   aap_healthcheck_extra_args    - extra CLI args, e.g. ['--verbose', '--token-file', '/home/aap/.aap/token']
 #   aap_healthcheck_script_src    - local path to the script (default: repo root script)
 #   aap_healthcheck_check_postgres - set false to skip PostgreSQL checks (--skip-postgres)
+#   aap_healthcheck_check_iops     - set true to run optional fio IOPS probe (--check-iops)
 #
 # Installer inventory variables matching (gateway|controller|hub|eda)_pg_*,
 # pg_host, pg_port, postgresql_admin_*, receptor_* (including receptor_type), redis_*,
@@ -95,6 +96,14 @@
           AAP_GATEWAY_PRIMARY_HOST: "{{ groups['automationgateway'] | default([]) | first | default('') }}"
           AAP_HUB_HOST_COUNT: "{{ groups['automationhub'] | default([]) | length }}"
           REDIS_MODE: "{{ redis_mode | default('cluster') }}"
+          AAP_HEALTHCHECK_CHECK_IOPS: "{{ '1' if (aap_healthcheck_check_iops | default(false) | bool) else '0' }}"
+          AAP_HEALTHCHECK_MIN_DISK_IOPS: "{{ aap_healthcheck_min_disk_iops | default(3000) }}"
+          AAP_HEALTHCHECK_IOPS_RUNTIME: "{{ aap_healthcheck_iops_runtime | default(30) }}"
+          AAP_HEALTHCHECK_IOPS_IODEPTH: "{{ aap_healthcheck_iops_iodepth | default(32) }}"
+          AAP_HEALTHCHECK_IOPS_NUMJOBS: "{{ aap_healthcheck_iops_numjobs | default(4) }}"
+          AAP_HEALTHCHECK_IOPS_BS: "{{ aap_healthcheck_iops_bs | default('4k') }}"
+          AAP_HEALTHCHECK_IOPS_RW: "{{ aap_healthcheck_iops_rw | default('randread') }}"
+          AAP_HEALTHCHECK_IOPS_SIZE: "{{ aap_healthcheck_iops_size | default('256M') }}"
 
     - name: Add matching installer inventory variables to healthcheck script environment
       ansible.builtin.set_fact:
@@ -202,6 +211,14 @@
         aap_healthcheck_script_environment:
           AAP_GATEWAY_PRIMARY_HOST: "{{ groups['automationgateway'] | default([]) | first | default('') }}"
           REDIS_MODE: "{{ redis_mode | default('cluster') }}"
+          AAP_HEALTHCHECK_CHECK_IOPS: "{{ '1' if (aap_healthcheck_check_iops | default(false) | bool) else '0' }}"
+          AAP_HEALTHCHECK_MIN_DISK_IOPS: "{{ aap_healthcheck_min_disk_iops | default(3000) }}"
+          AAP_HEALTHCHECK_IOPS_RUNTIME: "{{ aap_healthcheck_iops_runtime | default(30) }}"
+          AAP_HEALTHCHECK_IOPS_IODEPTH: "{{ aap_healthcheck_iops_iodepth | default(32) }}"
+          AAP_HEALTHCHECK_IOPS_NUMJOBS: "{{ aap_healthcheck_iops_numjobs | default(4) }}"
+          AAP_HEALTHCHECK_IOPS_BS: "{{ aap_healthcheck_iops_bs | default('4k') }}"
+          AAP_HEALTHCHECK_IOPS_RW: "{{ aap_healthcheck_iops_rw | default('randread') }}"
+          AAP_HEALTHCHECK_IOPS_SIZE: "{{ aap_healthcheck_iops_size | default('256M') }}"
 
     - name: Add matching installer inventory variables to database host script environment
       ansible.builtin.set_fact:

@@ -25,6 +25,7 @@
 #   --api-host HOST     Base host for API probes (default: this node's FQDN on
 #                         the HTTPS port for the selected --nodetype)
 #   --log-lines N       Lines of container log to scan for errors (default: 200)
+#   --check-iops        Opt-in fio disk IOPS probe (~30s; FAIL if below min)
 #   --verbose, -v       Show extra detail (full container list, log excerpts)
 #   --no-color          Disable colored output
 #   --help, -h          Show this help
@@ -89,6 +90,14 @@ FAIL_COUNT=0
 NO_HEADER=0
 NO_SUMMARY=0
 PREINSTALL=0       # 1 = pre-install checks (no existing AAP deployment)
+CHECK_IOPS=0       # 1 = run optional fio IOPS probe (--check-iops)
+MIN_DISK_IOPS=3000
+IOPS_RUNTIME=30
+IOPS_IODEPTH=32
+IOPS_NUMJOBS=4
+IOPS_BS="4k"
+IOPS_RW="randread"
+IOPS_SIZE="256M"
 AAP_CONTAINER_PATTERN='automation|gateway|controller|pulp|hub|receptor|postgres|redis|eda|awx|aap|envoy'
 
 # ----------------------------- arg parsing ---------------------------------
@@ -147,6 +156,12 @@ Options:
                         hybrid, hop, or execution. Usually exported from
                         inventory by the healthcheck playbook.
   --log-lines N       Lines of container log to scan for errors (default: 200)
+  --check-iops        Opt-in fio random-I/O probe under $HOME (~30s). FAIL if
+                        measured IOPS is below the minimum (default 3000).
+                        Off by default. Also via AAP_HEALTHCHECK_CHECK_IOPS=1.
+                        Skipped on external DB hosts and hop nodes. Missing fio
+                        is a WARN when enabled. Tuning via AAP_HEALTHCHECK_MIN_DISK_IOPS
+                        and AAP_HEALTHCHECK_IOPS_{RUNTIME,IODEPTH,NUMJOBS,BS,RW,SIZE}.
   --verbose, -v       Show extra detail (full container list, log excerpts)
   --no-color          Disable colored output
   --preinstall        Pre-install checks for a host with no existing AAP deployment.
@@ -208,6 +223,7 @@ while [[ $# -gt 0 ]]; do
     --receptor-type=*) RECEPTOR_TYPE="${1#*=}"; shift ;;
     --log-lines) LOG_LINES="${2:-}"; shift 2 ;;
     --log-lines=*) LOG_LINES="${1#*=}"; shift ;;
+    --check-iops) CHECK_IOPS=1; shift ;;
     -v|--verbose) VERBOSE=1; shift ;;
     --no-color)  USE_COLOR=0; shift ;;
     --preinstall) PREINSTALL=1; shift ;;
@@ -226,6 +242,18 @@ esac
 case "${AAP_HEALTHCHECK_SKIP_POSTGRES:-}" in
   1|true|yes|TRUE|YES) SKIP_POSTGRES=1 ;;
 esac
+
+case "${AAP_HEALTHCHECK_CHECK_IOPS:-}" in
+  1|true|yes|TRUE|YES) CHECK_IOPS=1 ;;
+esac
+
+[[ -n "${AAP_HEALTHCHECK_MIN_DISK_IOPS:-}" ]] && MIN_DISK_IOPS="${AAP_HEALTHCHECK_MIN_DISK_IOPS}"
+[[ -n "${AAP_HEALTHCHECK_IOPS_RUNTIME:-}" ]] && IOPS_RUNTIME="${AAP_HEALTHCHECK_IOPS_RUNTIME}"
+[[ -n "${AAP_HEALTHCHECK_IOPS_IODEPTH:-}" ]] && IOPS_IODEPTH="${AAP_HEALTHCHECK_IOPS_IODEPTH}"
+[[ -n "${AAP_HEALTHCHECK_IOPS_NUMJOBS:-}" ]] && IOPS_NUMJOBS="${AAP_HEALTHCHECK_IOPS_NUMJOBS}"
+[[ -n "${AAP_HEALTHCHECK_IOPS_BS:-}" ]] && IOPS_BS="${AAP_HEALTHCHECK_IOPS_BS}"
+[[ -n "${AAP_HEALTHCHECK_IOPS_RW:-}" ]] && IOPS_RW="${AAP_HEALTHCHECK_IOPS_RW}"
+[[ -n "${AAP_HEALTHCHECK_IOPS_SIZE:-}" ]] && IOPS_SIZE="${AAP_HEALTHCHECK_IOPS_SIZE}"
 
 NODETYPE="$(echo "${NODETYPE}" | tr '[:upper:]' '[:lower:]')"
 case "${NODETYPE}" in
@@ -1392,6 +1420,125 @@ check_client_request_timeout() {
   fi
 }
 
+# Optional fio IOPS probe (opt-in via --check-iops / AAP_HEALTHCHECK_CHECK_IOPS).
+# Per-host System resources check only. FAIL when measured IOPS < MIN_DISK_IOPS.
+check_disk_iops() {
+  [[ "${CHECK_IOPS}" -eq 1 ]] || return 0
+
+  if is_external_database_host; then
+    info "External/native database host — skipping disk IOPS probe"
+    return 0
+  fi
+  if [[ "${NODETYPE}" == "hop_nodes" || "${RECEPTOR_TYPE}" == "hop" ]]; then
+    info "Hop node — skipping disk IOPS probe"
+    return 0
+  fi
+
+  if ! have fio; then
+    warn "fio not installed — cannot measure disk IOPS (install fio, or omit --check-iops)"
+    return 0
+  fi
+
+  local probe_dir="${HOME:-/tmp}"
+  [[ -d "${probe_dir}" && -w "${probe_dir}" ]] || probe_dir="/tmp"
+  local probe_file json_file
+  probe_file="$(mktemp "${probe_dir}/aap-iops.XXXXXX" 2>/dev/null || mktemp "/tmp/aap-iops.XXXXXX")"
+  json_file="${probe_file}.json"
+  # fio --filename creates/uses the file; remove any empty mktemp stub first.
+  rm -f "${probe_file}"
+
+  local fio_rc=0 measured="" fio_err=""
+  # Prefer an async engine when it actually works. io_uring is often listed but
+  # blocked for unprivileged users (EPERM on io_queue_init) — fall back to sync.
+  local -a fio_engine=()
+  local enghelp candidate
+  enghelp="$(fio --enghelp 2>/dev/null | sed 's/^[[:space:]]*//' || true)"
+  for candidate in io_uring libaio; do
+    grep -qx "${candidate}" <<<"${enghelp}" || continue
+    if fio --name=aap-iops-probe --filename="${probe_file}" \
+        --ioengine="${candidate}" --rw=read --bs=4k --iodepth=1 --numjobs=1 \
+        --size=4k --runtime=1 --time_based --direct=1 \
+        --output-format=normal >/dev/null 2>&1; then
+      fio_engine=(--ioengine="${candidate}")
+      rm -f "${probe_file}"
+      break
+    fi
+    rm -f "${probe_file}"
+  done
+  # Write JSON to a file: fio may print a non-JSON "note:" line on stdout.
+  fio_err="$(fio --name=aap-iops \
+    --filename="${probe_file}" \
+    "${fio_engine[@]}" \
+    --rw="${IOPS_RW}" \
+    --bs="${IOPS_BS}" \
+    --iodepth="${IOPS_IODEPTH}" \
+    --numjobs="${IOPS_NUMJOBS}" \
+    --size="${IOPS_SIZE}" \
+    --runtime="${IOPS_RUNTIME}" \
+    --time_based \
+    --direct=1 \
+    --group_reporting \
+    --output-format=json \
+    --output="${json_file}" 2>&1 >/dev/null)" || fio_rc=$?
+  rm -f "${probe_file}"
+
+  if [[ "${fio_rc}" -ne 0 ]]; then
+    rm -f "${json_file}"
+    fio_err="$(printf '%s' "${fio_err}" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | cut -c1-200)"
+    if [[ -n "${fio_err}" ]]; then
+      fail "fio failed (rc=${fio_rc}) during disk IOPS probe: ${fio_err}"
+    else
+      fail "fio failed (rc=${fio_rc}) during disk IOPS probe"
+    fi
+    return 0
+  fi
+  if [[ ! -s "${json_file}" ]]; then
+    rm -f "${json_file}"
+    fail "fio produced no JSON output during disk IOPS probe"
+    return 0
+  fi
+  if ! have python3; then
+    rm -f "${json_file}"
+    fail "python3 not available — cannot parse fio JSON for disk IOPS"
+    return 0
+  fi
+
+  # fio sometimes prefixes JSON with a "note:" line; parse from the first '{'.
+  measured="$(python3 -c '
+import json, sys
+rw = (sys.argv[1] or "randread").lower()
+path = sys.argv[2]
+try:
+    raw = open(path, "r", encoding="utf-8", errors="replace").read()
+    start = raw.find("{")
+    if start < 0:
+        sys.exit(2)
+    job = (json.loads(raw[start:]).get("jobs") or [{}])[0]
+except Exception:
+    sys.exit(2)
+read_iops = float((job.get("read") or {}).get("iops") or 0)
+write_iops = float((job.get("write") or {}).get("iops") or 0)
+if rw in ("randwrite", "write"):
+    print(int(round(write_iops)))
+elif rw in ("randrw", "rw", "readwrite"):
+    print(int(round(read_iops + write_iops)))
+else:
+    print(int(round(read_iops)))
+' "${IOPS_RW}" "${json_file}" 2>/dev/null)" || measured=""
+  rm -f "${json_file}"
+
+  if [[ -z "${measured}" || ! "${measured}" =~ ^[0-9]+$ ]]; then
+    fail "could not parse fio JSON output for disk IOPS"
+    return 0
+  fi
+
+  if [[ "${measured}" -ge "${MIN_DISK_IOPS}" ]]; then
+    pass "Disk IOPS ~${measured} on ${probe_dir} (${IOPS_RW}, ${IOPS_RUNTIME}s) — meets ${MIN_DISK_IOPS} minimum"
+  else
+    fail "Disk IOPS ~${measured} on ${probe_dir} (${IOPS_RW}, ${IOPS_RUNTIME}s) — below ${MIN_DISK_IOPS} IOPS minimum required for AAP"
+  fi
+}
+
 common_checks() {
   check_hostname
   check_install_user_home
@@ -1440,6 +1587,8 @@ common_checks() {
     else pass "Disk ${p} at ${usep}%"
     fi
   done
+
+  check_disk_iops
 
   check_selinux
 

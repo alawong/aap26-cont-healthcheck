@@ -14,4 +14,7 @@
 {%- if aap_healthcheck_redis_host | default('') | trim | length > 0 -%}
 {%- set args = args + ['--redis-host', aap_healthcheck_redis_host ~ ':' ~ aap_healthcheck_redis_port] -%}
 {%- endif -%}
+{%- if aap_healthcheck_check_iops | default(false) | bool -%}
+{%- set args = args + ['--check-iops'] -%}
+{%- endif -%}
 args: {{ args | to_json }}

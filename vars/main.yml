@@ -8,6 +8,18 @@ aap_healthcheck_extra_args: []
 # Equivalent to passing --skip-postgres to the script.
 aap_healthcheck_check_postgres: true
 
+# Optional fio IOPS probe (disabled by default). When enabled, FAIL if below min.
+# Per-host only. Equivalent to passing --check-iops to the script.
+# Skipped on external DB hosts and hop nodes. Missing fio → WARN.
+aap_healthcheck_check_iops: false
+aap_healthcheck_min_disk_iops: 3000
+aap_healthcheck_iops_runtime: 30
+aap_healthcheck_iops_iodepth: 32
+aap_healthcheck_iops_numjobs: 4
+aap_healthcheck_iops_bs: 4k
+aap_healthcheck_iops_rw: randread
+aap_healthcheck_iops_size: 256M
+
 aap_healthcheck_inventory_var_pattern: >-
   (gateway|controller|hub|eda)_pg_|^pg_host$|^pg_port$|postgresql_admin_|^postgres_admin_|^postgresql_port$|^install_pg_port$|^receptor_|redis_|^gateway_redis|^eda_redis|^registry_url$|(gateway|controller|hub|eda)_nginx_|^hub_shared_data_|^hub_storage_backend$|^client_request_timeout$|^gateway_main_url$
 

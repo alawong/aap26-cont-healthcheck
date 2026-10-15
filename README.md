@@ -126,6 +126,7 @@ If your filesystem is mounted `noexec`, run it with `bash aap26-healthcheck.sh .
 | `--external-db`            | Database is external/managed (not an AAP Podman postgres). On app nodes: skips `postgresql_admin_password` secret requirement (also auto-detected). On `--nodetype database`: native PostgreSQL via `psql` — Podman is not required. |
 | `--db-host HOST[:PORT]`    | External database host (implies `--external-db`). Enables a TCP reachability test to the DB; port defaults to 5432.                                                                                                                  |
 | `--skip-postgres`          | Skip PostgreSQL checks (SQL, listener, hstore, component DBs). Also `AAP_HEALTHCHECK_SKIP_POSTGRES=1` or playbook `aap_healthcheck_check_postgres=false`.                                                                              |
+| `--check-iops`             | Opt-in `fio` random-I/O probe under `$HOME` (~30s). **FAIL** if below minimum (default 3000). Off by default. Also `AAP_HEALTHCHECK_CHECK_IOPS=1` or playbook `aap_healthcheck_check_iops=true`. Skips external DB / hop nodes; missing `fio` → WARN. |
 | `--external-redis`         | Redis is external/managed, not a local container. Auto-detected when no local redis container is found.                                                                                                                              |
 | `--redis-host HOST[:PORT]` | External Redis host (implies `--external-redis`). Enables a TCP reachability test to Redis; port defaults to 6379.                                                                                                                   |
 | `--log-lines N`            | Lines of container log to scan for errors. Default `200`.                                                                                                                                                                            |
@@ -353,6 +354,8 @@ without changing the playbook.
 | ---------------------------- | -------------------------------------------------------------- |
 | `aap_healthcheck_extra_args` | Extra arguments forwarded to the script, e.g. `["--verbose"]`. |
 | `aap_healthcheck_check_postgres` | Set `false` to skip PostgreSQL checks (SQL/listener/hstore, soft inventory PG credential checks, DB `add_host` SSH play, and PG TCP probes). Same as `--skip-postgres`. Default `true`. |
+| `aap_healthcheck_check_iops` | Set `true` to run a per-host `fio` IOPS probe (~30s; **off by default**). **FAIL** if below `aap_healthcheck_min_disk_iops` (default `3000`). Requires `fio` on the target (missing → WARN). Skips external DB / hop. Same as `--check-iops`. |
+| `aap_healthcheck_min_disk_iops` | Minimum acceptable IOPS when the probe is enabled. Default `3000`. |
 | `aap_api_token`              | Override the vault-encrypted token from the playbook.          |
 
 
@@ -382,6 +385,14 @@ With verbose script output:
 ansible-playbook -i inventory aap26-healthcheck.yml \
   -e aap_aio_deployment=true \
   -e 'aap_healthcheck_extra_args=["--verbose"]' \
+  --ask-vault-pass
+```
+
+With optional disk IOPS probe (requires `fio` on targets; ~30s per host):
+
+```bash
+ansible-playbook -i inventory aap26-healthcheck.yml \
+  -e aap_healthcheck_check_iops=true \
   --ask-vault-pass
 ```
 
@@ -442,7 +453,8 @@ tokens, and the receptor mesh, so a node that isn't NTP-synced is flagged
 - **User namespace mappings** — verifies the install user has `/etc/subuid` and
 `/etc/subgid` ranges; without them rootless containers and EEs can't start.
 - **System resources** — available memory, load average, and disk usage on `/`,
-`/var`, `$HOME`, and the Podman graphroot.
+`/var`, `$HOME`, and the Podman graphroot. Optional `fio` IOPS probe vs 3000
+when `aap_healthcheck_check_iops=true` / `--check-iops`.
 - **SELinux** — runtime mode (Enforcing = PASS, Permissive = WARN,
 Disabled = FAIL); persistent `/etc/selinux/config` vs runtime (reboot safety);
 loaded policy is `targeted`; `container-selinux` installed; a running
