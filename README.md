@@ -406,8 +406,9 @@ ansible-playbook -i inventory aap26-healthcheck.yml \
 `--nodetype aio`.
 - The vault-encrypted `aap_api_token` is exported as `$AAP_TOKEN` on each node
 during the script run.
-- Per-node failures are collected (`ignore_errors: true` on the script task) so
-every node is checked before the playbook exits.
+- Per-node failures are collected (`failed_when: false` on the script task) so
+every node is checked before the playbook exits. Full per-host output goes to
+the report files rather than a large Ansible fatal dump in the console.
 - A timestamped report is written to
 `reports/aap26-healthcheck-report-<timestamp>.txt`. The playbook fails at the
 end if any node reported failures — review the report file for details.

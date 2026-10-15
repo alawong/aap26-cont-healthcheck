@@ -157,7 +157,7 @@
       when: not aap_aio_deployment
       register: aap_healthcheck_result_enterprise
       changed_when: false
-      ignore_errors: true
+      failed_when: false
       environment: "{{ aap_healthcheck_script_environment }}"
 
     - name: Run pre-install checks for aio deployment
@@ -173,7 +173,7 @@
       when: aap_aio_deployment
       register: aap_healthcheck_result_aio
       changed_when: false
-      ignore_errors: true
+      failed_when: false
       environment: "{{ aap_healthcheck_script_environment }}"
 
     - name: Select pre-install script result for this host
@@ -237,7 +237,7 @@
           {{ aap_healthcheck_extra_args | join(' ') }}
       register: aap_healthcheck_result
       changed_when: false
-      ignore_errors: true
+      failed_when: false
       environment: "{{ aap_healthcheck_script_environment }}"
 
     - name: Set database nodetype for report rendering
